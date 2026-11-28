@@ -541,17 +541,34 @@ namespace
 	}
 
 	/**
+	 * ^\.(?:[A-Za-z0-9]{1,6}(?![A-Za-z0-9])|\[) at At: a dot, then 1 to 6
+	 * letters or digits with no letter or digit after them, or a dot then
+	 * '[' (a run a scrub already made [token]). Reads at most 8 characters.
+	 */
+	bool IsExtensionAt(const FString& T, int32 At)
+	{
+		if (At + 1 >= T.Len() || !Is(T[At], '.')) return false;
+		if (Is(T[At + 1], '[')) return true;
+		int32 Count = 0;
+		while (At + 1 + Count < T.Len() && IsAlnum(T[At + 1 + Count]))
+		{
+			if (++Count > 6) return false;
+		}
+		return Count >= 1;
+	}
+
+	/**
 	 * A path: a run with a '/' whose every piece is made of words, that
 	 * starts with '/' (absolute, res://, C:/, /Game/), comes right after '.'
-	 * (a host or file name), or is followed by '.' and a letter, digit or '['
-	 * (an extension; '[' keeps a second scrub the same). Anything else with a
+	 * (a host or file name), or is followed by an extension (IsExtensionAt;
+	 * '.[' keeps a second scrub the same). Anything else with a
 	 * '/' may be a secret and is not kept.
 	 */
 	bool IsPathRun(const FString& T, int32 From, int32 To)
 	{
 		const bool bLeadingSlash = Is(T[From], '/');
 		const bool bAfterDot = From >= 1 && Is(T[From - 1], '.');
-		const bool bExtension = To + 1 < T.Len() && Is(T[To], '.') && (IsAlnum(T[To + 1]) || Is(T[To + 1], '['));
+		const bool bExtension = IsExtensionAt(T, To);
 		if (!bLeadingSlash && !bAfterDot && !bExtension) return false;
 		bool bSlash = false;
 		int32 PieceStart = From;

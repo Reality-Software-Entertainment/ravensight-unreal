@@ -13,7 +13,8 @@ Error capture contract version 7.
   by `_` or `-`) is now `[token]` unless it is a code name made of ordinary
   words: followed by `(` or ` (`, or right after `.` or `::`. A run with
   slashes is kept as a path only when it starts with `/`, follows a host or
-  file name, or is followed by a file extension, and only when no piece
+  file name, or is followed by a file extension of 1 to 6 letters or
+  digits, and only when no piece
   looks like an id (a word holds at most one number of up to 4 digits, at
   its end), so a secret shaped like a path is now `[token]`. A bare name
   outside a call or member and a relative folder with no extension are now
