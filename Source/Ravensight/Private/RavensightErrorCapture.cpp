@@ -481,12 +481,23 @@ namespace
 		return true;
 	}
 
+	// Contract version 7, ported from the server's errorScrub.js rule 6. A
+	// run of 32 or more of [A-Za-z0-9+/=_-] becomes [token] unless it is a
+	// name or a path; scrubbing wins on doubt.
+
 	/**
-	 * ^[^0-9]*[0-9]{0,4}$: no digit, or one run of at most 4 digits at the
-	 * end (slot2, Level2, 2026), so an id such as abc123def456 is not a word.
+	 * A word part: lowercase, CamelCase or an acronym (1 to 6 capitals or
+	 * digits), always under 32 characters; its digits are one run of at most
+	 * 4 at its end (^[^0-9]*[0-9]{0,4}$), and an acronym with both a capital
+	 * and a digit is at most 3 characters (slot2, 2026, UE5; not
+	 * abc123def456 or AB12).
 	 */
-	bool DigitsAreATrailingNumber(const FString& T, int32 From, int32 To)
+	bool IsWordPart(const FString& T, int32 From, int32 To)
 	{
+		const int32 Length = To - From;
+		if (Length < 1 || Length >= 32) return false;
+		const bool bAcronym = IsShortCaps(T, From, To);
+		if (!bAcronym && !IsLowerWord(T, From, To) && !IsPascalWord(T, From, To)) return false;
 		int32 First = From;
 		while (First < To && !IsDigit(T[First])) ++First;
 		if (To - First > 4) return false;
@@ -494,16 +505,21 @@ namespace
 		{
 			if (!IsDigit(T[Index])) return false;
 		}
+		if (bAcronym && Length > 3)
+		{
+			bool bCapital = false;
+			bool bDigit = false;
+			for (int32 Index = From; Index < To; ++Index)
+			{
+				bCapital = bCapital || IsUpper(T[Index]);
+				bDigit = bDigit || IsDigit(T[Index]);
+			}
+			if (bCapital && bDigit) return false;
+		}
 		return true;
 	}
 
-	/**
-	 * Made of words (contract version 7): split on '_' or '-', every part is
-	 * empty or a word part: lowercase under 32 characters, CamelCase of any
-	 * length, or an acronym of 1 to 6 capitals or digits, and outside an
-	 * acronym its digits are one trailing number of at most 4. BP_Player_Controller_2026 and
-	 * _on_slot_gui_input are words.
-	 */
+	/** Made of words: split on '_' or '-', every part is empty or a word part. */
 	bool IsWords(const FString& T, int32 From, int32 To)
 	{
 		int32 PartStart = From;
@@ -513,9 +529,7 @@ namespace
 			{
 				continue;
 			}
-			const int32 Length = Index - PartStart;
-			if (Length > 0 && !IsShortCaps(T, PartStart, Index)
-				&& (!((Length < 32 && IsLowerWord(T, PartStart, Index)) || IsPascalWord(T, PartStart, Index)) || !DigitsAreATrailingNumber(T, PartStart, Index)))
+			if (Index > PartStart && !IsWordPart(T, PartStart, Index))
 			{
 				return false;
 			}
@@ -525,51 +539,48 @@ namespace
 	}
 
 	/**
-	 * A name: no digit and no '/', made of words, and reads as code: followed
-	 * by '(' or " (", or right after '.' or "::". Quotes are not context.
+	 * A name: no digit and no '/', made of words, and reads as code: the text
+	 * after starts with '(' or " (", or the text before ends with '.' or is
+	 * "::". Quotes are not context.
 	 */
 	bool IsNameRun(const FString& T, int32 From, int32 To)
 	{
-		const bool bCall = (To < T.Len() && Is(T[To], '(')) || (To + 1 < T.Len() && Is(T[To], ' ') && Is(T[To + 1], '('));
-		const bool bMember = (From >= 1 && Is(T[From - 1], '.')) || (From >= 2 && Is(T[From - 2], ':') && Is(T[From - 1], ':'));
-		if (!bCall && !bMember) return false;
 		for (int32 Index = From; Index < To; ++Index)
 		{
 			if (IsDigit(T[Index]) || Is(T[Index], '/')) return false;
 		}
-		return IsWords(T, From, To);
+		if (!IsWords(T, From, To)) return false;
+		const bool bCall = (To < T.Len() && Is(T[To], '(')) || (To + 1 < T.Len() && Is(T[To], ' ') && Is(T[To + 1], '('));
+		const bool bMember = (From >= 1 && Is(T[From - 1], '.')) || (From >= 2 && Is(T[From - 2], ':') && Is(T[From - 1], ':'));
+		return bCall || bMember;
 	}
 
 	/**
-	 * ^\.(?:[A-Za-z0-9]{1,6}(?![A-Za-z0-9])|\[) at At: a dot, then 1 to 6
-	 * letters or digits with no letter or digit after them, or a dot then
-	 * '[' (a run a scrub already made [token]). Reads at most 8 characters.
+	 * ^\.[A-Za-z0-9]{1,6}(?![A-Za-z0-9+/=_-]) at At: a dot, 1 to 6 letters or
+	 * digits, then the end or a character outside the run alphabet. Reads at
+	 * most 8 characters.
 	 */
 	bool IsExtensionAt(const FString& T, int32 At)
 	{
-		if (At + 1 >= T.Len() || !Is(T[At], '.')) return false;
-		if (Is(T[At + 1], '[')) return true;
+		if (At >= T.Len() || !Is(T[At], '.')) return false;
 		int32 Count = 0;
 		while (At + 1 + Count < T.Len() && IsAlnum(T[At + 1 + Count]))
 		{
 			if (++Count > 6) return false;
 		}
-		return Count >= 1;
+		if (Count == 0) return false;
+		const int32 Next = At + 1 + Count;
+		return Next >= T.Len() || !IsLongRunChar(T[Next]);
 	}
 
 	/**
-	 * A path: a run with a '/' whose every piece is made of words, that
-	 * starts with '/' (absolute, res://, C:/, /Game/), comes right after '.'
-	 * (a host or file name), or is followed by an extension (IsExtensionAt;
-	 * '.[' keeps a second scrub the same). Anything else with a
-	 * '/' may be a secret and is not kept.
+	 * A path: a '/', every '/' piece empty or under 32 characters and made
+	 * of words, and either a leading '/' (absolute, res://, user://, C:/) or
+	 * an extension right after the run. Nothing else is evidence.
 	 */
 	bool IsPathRun(const FString& T, int32 From, int32 To)
 	{
-		const bool bLeadingSlash = Is(T[From], '/');
-		const bool bAfterDot = From >= 1 && Is(T[From - 1], '.');
-		const bool bExtension = IsExtensionAt(T, To);
-		if (!bLeadingSlash && !bAfterDot && !bExtension) return false;
+		if (!Is(T[From], '/') && !IsExtensionAt(T, To)) return false;
 		bool bSlash = false;
 		int32 PieceStart = From;
 		for (int32 Index = From; Index <= To; ++Index)
@@ -580,6 +591,7 @@ namespace
 			}
 			bSlash = bSlash || Index < To;
 			const int32 Length = Index - PieceStart;
+			if (Length >= 32) return false;
 			if (Length > 0 && !IsWords(T, PieceStart, Index))
 			{
 				return false;
@@ -589,11 +601,7 @@ namespace
 		return bSlash;
 	}
 
-	/**
-	 * 32 or more of [A-Za-z0-9+/=_-] become [token] unless the run is a name
-	 * or a path (contract version 7): a secret is a token with or without a
-	 * digit or slashes.
-	 */
+	/** Each run of 32 or more run characters is kept as a name or a path, otherwise [token]. */
 	FString ScrubLongRuns(const FString& Text)
 	{
 		FString Out;

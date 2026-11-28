@@ -365,9 +365,9 @@ What is sent, and what never is:
   strings, `gt_` keys and long runs of key like characters become `[token]`, with
   or without a digit, unless the run is a code name made of ordinary words
   with no digit (followed by `(` or right after `.` or `::`), or a file path
-  made of ordinary words that starts with `/`, follows a host or file name,
-  or ends in a file extension of 1 to 6 letters or digits (a word holds at most one number of up to 4
-  digits, at its end); IPv4 and IPv6 addresses become
+  made of ordinary words that starts with `/` or ends in a real file
+  extension (a dot and 1 to 6 letters or digits). Every word is under 32
+  characters and holds at most one number of up to 4 digits, at its end; IPv4 and IPv6 addresses become
   `[ip]`; `/Users/<name>`, `/home/<name>`, `C:\Users\<name>` and
   `C:\Documents and Settings\<name>` become `~`, the whole name, spaces
   included;

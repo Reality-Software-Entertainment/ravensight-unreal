@@ -12,13 +12,14 @@ Error capture contract version 7.
   characters with no digit (a mixed-case or base64 secret, or words joined
   by `_` or `-`) is now `[token]` unless it is a code name made of ordinary
   words: followed by `(` or ` (`, or right after `.` or `::`. A run with
-  slashes is kept as a path only when it starts with `/`, follows a host or
-  file name, or is followed by a file extension of 1 to 6 letters or
-  digits, and only when no piece
-  looks like an id (a word holds at most one number of up to 4 digits, at
-  its end), so a secret shaped like a path is now `[token]`. A bare name
-  outside a call or member and a relative folder with no extension are now
-  scrubbed too. The shared scrub vectors are version 7.
+  slashes is kept as a path only when it starts with `/` or is followed by
+  a real file extension (a dot and 1 to 6 letters or digits), and only when
+  every piece is made of ordinary words, so a secret shaped like a path is
+  now `[token]`. Every word is under 32 characters and holds at most one
+  number of up to 4 digits, at its end; a capital and digit acronym is at
+  most 3 characters (`UE5`). A bare name outside a call or member, a word of
+  32 or more characters and a relative folder with no extension are now
+  scrubbed too. The shared scrub vectors are version 7 (59 cases).
 * A `UE_LOG` line at `Error` and a failed `ensure` are now sent with
   `rs_severity` `error`, matching the Godot SDK and the contract; 0.6.0 and
   earlier sent `warning`. `Fatal` stays `critical`.

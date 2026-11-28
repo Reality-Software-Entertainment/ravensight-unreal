@@ -111,6 +111,7 @@ void FRavensightErrorCaptureSpec::Define()
 			TestTrue("engine path", Same(RavensightErrors::Scrub(TEXT("Engine/Source/Runtime/Core/Private/Misc/AssertionMacros2.cpp:42")),
 				TEXT("Engine/Source/Runtime/Core/Private/Misc/AssertionMacros2.cpp:42")));
 			TestTrue("secret", Same(RavensightErrors::Scrub(TEXT("k wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY1 x")), TEXT("k [token] x")));
+			TestTrue("a word of 32 or more is a token even in a call", Same(RavensightErrors::Scrub(TEXT("at OnPointerClickHandlerImplementationForTheMenu()")), TEXT("at [token]()")));
 			TestTrue("a bare name outside a call or member is a token (contract 7)", Same(RavensightErrors::Scrub(TEXT("OnPointerClickHandlerImplementationForTheMenu failed")), TEXT("[token] failed")));
 			TestTrue("a slashed run with no leading slash or extension is a token", Same(RavensightErrors::Scrub(TEXT("cfg ab12cd/ef34gh/ij56kl/mn78op/qr90st/uv12wx")), TEXT("cfg [token]")));
 		});
@@ -120,7 +121,7 @@ void FRavensightErrorCaptureSpec::Define()
 			const char* const Kept[] = {
 				"at on_pointer_click_handler_for_the_menu_screen (menu.gd:4)",
 				"at Menu.OnPointerClick_HandlerImplementation_ForTheMenu failed",
-				"at OnPointerClickHandlerImplementationForTheMenu()",
+				"at Menu.OnPointerClickHandlerForTheMenu_Screen()",
 				"at Menu::on_pointer_click_handler_for_the_menu_screen",
 				"cpp Foo::Bar at 12:30:45",
 				"at onKick (index.js:12:34)",
