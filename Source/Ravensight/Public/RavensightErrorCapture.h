@@ -55,7 +55,7 @@ enum class ERavensightLineAction : uint8
 /** One automatic capture, before it is scrubbed, cut and checked against the caps. */
 struct RAVENSIGHT_API FRavensightCapturedError
 {
-	/** warning (an engine log error or an ensure), error (an uncaught Blueprint exception) or critical (Fatal). */
+	/** error (an engine log error, an ensure or an uncaught Blueprint exception) or critical (Fatal). */
 	FString Severity;
 	FString Message;
 	FString Stack;
@@ -209,7 +209,7 @@ public:
 	 */
 	bool OnLine(ERavensightLogLevel Level, const FString& Category, const FString& Text, double NowSeconds, FRavensightTypedEvent& Out);
 
-	/** One capture from a hook. Same result as OnLine. Error and Fatal lines become warning and critical. */
+	/** One capture from a hook. Same result as OnLine. Error and Fatal lines become error and critical. */
 	bool OnCapture(const FRavensightCapturedError& Error, double NowSeconds, FRavensightTypedEvent& Out);
 
 	/** A new session or identity: caps, trail and anything held start over. The answer is kept. */
