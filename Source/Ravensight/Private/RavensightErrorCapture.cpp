@@ -482,11 +482,12 @@ namespace
 	}
 
 	/**
-	 * A path word: one or more parts joined by '_' or '-', each part
-	 * lowercase, CamelCase, or an acronym of 1 to 6 capitals or digits, so
-	 * BP_Player_Controller_2026 is a word.
+	 * Made of words (contract version 7): split on '_' or '-', every part is
+	 * empty or a word part under 32 characters: lowercase, CamelCase, or an
+	 * acronym of 1 to 6 capitals or digits, so BP_Player_Controller_2026 and
+	 * _on_slot_gui_input are words.
 	 */
-	bool IsPathWord(const FString& T, int32 From, int32 To)
+	bool IsWords(const FString& T, int32 From, int32 To)
 	{
 		int32 PartStart = From;
 		for (int32 Index = From; Index <= To; ++Index)
@@ -495,7 +496,9 @@ namespace
 			{
 				continue;
 			}
-			if (!IsLowerWord(T, PartStart, Index) && !IsPascalWord(T, PartStart, Index) && !IsShortCaps(T, PartStart, Index))
+			const int32 Length = Index - PartStart;
+			if (Length >= 32) return false;
+			if (Length > 0 && !IsLowerWord(T, PartStart, Index) && !IsPascalWord(T, PartStart, Index) && !IsShortCaps(T, PartStart, Index))
 			{
 				return false;
 			}
@@ -504,13 +507,27 @@ namespace
 		return true;
 	}
 
+	/** A name: no digit and no '/', made of words. */
+	bool IsNameRun(const FString& T, int32 From, int32 To)
+	{
+		for (int32 Index = From; Index < To; ++Index)
+		{
+			if (IsDigit(T[Index]) || Is(T[Index], '/')) return false;
+		}
+		return IsWords(T, From, To);
+	}
+
 	/**
-	 * A run with a '/' whose every piece is empty or a path word under 32
-	 * characters: a file path, kept. Anything else with a '/' may be a
-	 * secret and is not.
+	 * A path: a run with a '/' whose every piece is empty or under 32
+	 * characters and made of words, that starts with '/' (absolute, res://,
+	 * C:/, /Game/) or is followed by '.' and a letter or digit (a file
+	 * extension). Anything else with a '/' may be a secret and is not kept.
 	 */
 	bool IsPathRun(const FString& T, int32 From, int32 To)
 	{
+		const bool bLeadingSlash = Is(T[From], '/');
+		const bool bExtension = To + 1 < T.Len() && Is(T[To], '.') && IsAlnum(T[To + 1]);
+		if (!bLeadingSlash && !bExtension) return false;
 		bool bSlash = false;
 		int32 PieceStart = From;
 		for (int32 Index = From; Index <= To; ++Index)
@@ -522,7 +539,7 @@ namespace
 			bSlash = bSlash || Index < To;
 			const int32 Length = Index - PieceStart;
 			if (Length >= 32) return false;
-			if (Length > 0 && !IsPathWord(T, PieceStart, Index))
+			if (Length > 0 && !IsWords(T, PieceStart, Index))
 			{
 				return false;
 			}
@@ -531,7 +548,11 @@ namespace
 		return bSlash;
 	}
 
-	/** 32 or more of [A-Za-z0-9+/=_-] with a digit in the run, unless it is a path. */
+	/**
+	 * 32 or more of [A-Za-z0-9+/=_-] become [token] unless the run is a name
+	 * or a path (contract version 7): a secret is a token with or without a
+	 * digit or slashes.
+	 */
 	FString ScrubLongRuns(const FString& Text)
 	{
 		FString Out;
@@ -546,7 +567,7 @@ namespace
 			}
 			const int32 Start = Index;
 			while (Index < Text.Len() && IsLongRunChar(Text[Index])) ++Index;
-			if (Index - Start >= 32 && HasDigit(Text, Start, Index) && !IsPathRun(Text, Start, Index))
+			if (Index - Start >= 32 && !IsNameRun(Text, Start, Index) && !IsPathRun(Text, Start, Index))
 			{
 				Out += TEXT("[token]");
 				continue;
@@ -955,8 +976,8 @@ bool FRavensightErrorPipeline::OnLine(ERavensightLogLevel Level, const FString& 
 	}
 
 	FRavensightCapturedError Error;
-	// The contract's engine log error is a warning; Fatal is critical.
-	Error.Severity = Level == ERavensightLogLevel::Fatal ? TEXT("critical") : TEXT("warning");
+	// A log line at Error is an error (contract version 7, Godot's mapping); Fatal is critical.
+	Error.Severity = Level == ERavensightLogLevel::Fatal ? TEXT("critical") : TEXT("error");
 	Error.Message = RavensightErrors::OneLine(Text);
 	Error.Source = RavensightErrors::SourceLog;
 	Error.ErrorType = Category;
