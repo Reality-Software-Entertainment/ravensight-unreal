@@ -15,9 +15,14 @@ SOURCE = os.path.join(TESTS, 'Fixtures', 'scrub-vectors.json')
 TARGET = os.path.join(TESTS, 'RavensightScrubVectors.inl')
 
 def literal(text):
-    if any(ord(c) > 126 or (ord(c) < 32 and c not in '\n\t') for c in text):
-        sys.exit('scrub-vectors: non ASCII or control text needs a TEXT() literal; extend the generator')
-    return json.dumps(text)
+    # A TEXT() literal, so the engine reads it as wide text; non ASCII is a
+    # \u escape (a C++ universal character name). C++ forbids that escape
+    # for control characters, so those stay refused.
+    if any(ord(c) < 32 and c not in '\n\t' for c in text):
+        sys.exit('scrub-vectors: control text needs a hand-written literal; extend the generator')
+    if any(ord(c) > 0xFFFF for c in text):
+        sys.exit('scrub-vectors: text outside the BMP needs a hand-written literal; extend the generator')
+    return 'TEXT(%s)' % json.dumps(text)
 
 with open(SOURCE, encoding='utf-8') as f:
     data = json.load(f)

@@ -19,7 +19,11 @@ Error capture contract version 7.
   number of up to 4 digits, at its end; a capital and digit acronym is at
   most 3 characters (`UE5`). A bare name outside a call or member, a word of
   32 or more characters and a relative folder with no extension are now
-  scrubbed too. The shared scrub vectors are version 7 (59 cases).
+  scrubbed too. A path piece may not have doubled, leading or trailing `_` or `-`.
+  A `(` followed by a combining mark is not a call, so the name before it
+  is scrubbed. A Windows home folder right after a digit (`1C:\Users\ann`)
+  is now `~` too, and the scrub rules run in the server's order, long runs
+  last. The shared scrub vectors are version 7 (68 cases).
 * A `UE_LOG` line at `Error` and a failed `ensure` are now sent with
   `rs_severity` `error`, matching the Godot SDK and the contract; 0.6.0 and
   earlier sent `warning`. `Fatal` stays `critical`.

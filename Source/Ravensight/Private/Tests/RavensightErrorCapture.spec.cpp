@@ -84,7 +84,7 @@ void FRavensightErrorCaptureSpec::Define()
 
 		It("produces the platform's shared fixture exactly (Fixtures/scrub-vectors.json)", [this]()
 		{
-			struct FVector { const char* Name; const char* In; const char* Out; };
+			struct FVector { const TCHAR* Name; const TCHAR* In; const TCHAR* Out; };
 			static const FVector Vectors[] = {
 #include "RavensightScrubVectors.inl"
 			};

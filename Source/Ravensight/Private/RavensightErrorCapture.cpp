@@ -293,7 +293,8 @@ namespace
 	{
 		const FString Windows = ReplaceAll(Text, [&Text](int32 Start, FString& Out) -> int32
 		{
-			if (!IsAlpha(Text[Start]) || !WordStart(Text, Start) || Start + 2 >= Text.Len() || !Is(Text[Start + 1], ':'))
+			// No word boundary before the drive letter: 1C:\Users\ann loses ann too.
+			if (!IsAlpha(Text[Start]) || Start + 2 >= Text.Len() || !Is(Text[Start + 1], ':'))
 			{
 				return -1;
 			}
@@ -539,6 +540,68 @@ namespace
 	}
 
 	/**
+	 * A path piece's words: as IsWords, but no part may be empty (no doubled,
+	 * leading or trailing '_' or '-'), as in contract version 6.
+	 */
+	bool IsPathWords(const FString& T, int32 From, int32 To)
+	{
+		int32 PartStart = From;
+		for (int32 Index = From; Index <= To; ++Index)
+		{
+			if (Index < To && !Is(T[Index], '_') && !Is(T[Index], '-'))
+			{
+				continue;
+			}
+			if (!IsWordPart(T, PartStart, Index))
+			{
+				return false;
+			}
+			PartStart = Index + 1;
+		}
+		return true;
+	}
+
+	/** U+0300-036F, U+1AB0-1AFF, U+1DC0-1DFF, U+20D0-20FF, U+FE20-FE2F. */
+	bool IsCombiningMark(uint32 Point)
+	{
+		return (Point >= 0x0300 && Point <= 0x036F) || (Point >= 0x1AB0 && Point <= 0x1AFF) || (Point >= 0x1DC0 && Point <= 0x1DFF)
+			|| (Point >= 0x20D0 && Point <= 0x20FF) || (Point >= 0xFE20 && Point <= 0xFE2F);
+	}
+
+	/**
+	 * True when the code point at Index is a combining mark. TCHAR is one
+	 * UTF-16 or UTF-32 unit in the engine, where every listed mark is one
+	 * unit; a one byte TCHAR (the host check) holds UTF-8, decoded here.
+	 */
+	bool IsCombiningMarkAt(const FString& T, int32 Index)
+	{
+		if (Index >= T.Len()) return false;
+		if constexpr (sizeof(TCHAR) == 1)
+		{
+			const uint32 B0 = Code(T[Index]) & 0xFF;
+			if (B0 >= 0xC0 && B0 < 0xE0 && Index + 1 < T.Len())
+			{
+				return IsCombiningMark(((B0 & 0x1F) << 6) | (Code(T[Index + 1]) & 0x3F));
+			}
+			if (B0 >= 0xE0 && B0 < 0xF0 && Index + 2 < T.Len())
+			{
+				return IsCombiningMark(((B0 & 0x0F) << 12) | ((Code(T[Index + 1]) & 0x3F) << 6) | (Code(T[Index + 2]) & 0x3F));
+			}
+			return false;
+		}
+		else
+		{
+			return IsCombiningMark(Code(T[Index]));
+		}
+	}
+
+	/** '(' at Index, not followed by a combining mark (which fails closed). */
+	bool IsCallAt(const FString& T, int32 Index)
+	{
+		return Index < T.Len() && Is(T[Index], '(') && !IsCombiningMarkAt(T, Index + 1);
+	}
+
+	/**
 	 * A name: no digit and no '/', made of words, and reads as code: the text
 	 * after starts with '(' or " (", or the text before ends with '.' or is
 	 * "::". Quotes are not context.
@@ -550,7 +613,7 @@ namespace
 			if (IsDigit(T[Index]) || Is(T[Index], '/')) return false;
 		}
 		if (!IsWords(T, From, To)) return false;
-		const bool bCall = (To < T.Len() && Is(T[To], '(')) || (To + 1 < T.Len() && Is(T[To], ' ') && Is(T[To + 1], '('));
+		const bool bCall = IsCallAt(T, To) || (To < T.Len() && Is(T[To], ' ') && IsCallAt(T, To + 1));
 		const bool bMember = (From >= 1 && Is(T[From - 1], '.')) || (From >= 2 && Is(T[From - 2], ':') && Is(T[From - 1], ':'));
 		return bCall || bMember;
 	}
@@ -575,7 +638,7 @@ namespace
 
 	/**
 	 * A path: a '/', every '/' piece empty or under 32 characters and made
-	 * of words, and either a leading '/' (absolute, res://, user://, C:/) or
+	 * of words with no empty part, and either a leading '/' (absolute, res://, user://, C:/) or
 	 * an extension right after the run. Nothing else is evidence.
 	 */
 	bool IsPathRun(const FString& T, int32 From, int32 To)
@@ -592,7 +655,7 @@ namespace
 			bSlash = bSlash || Index < To;
 			const int32 Length = Index - PieceStart;
 			if (Length >= 32) return false;
-			if (Length > 0 && !IsWords(T, PieceStart, Index))
+			if (Length > 0 && !IsPathWords(T, PieceStart, Index))
 			{
 				return false;
 			}
