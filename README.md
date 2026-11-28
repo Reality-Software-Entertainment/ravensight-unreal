@@ -363,9 +363,11 @@ What is sent, and what never is:
 * Every captured text is scrubbed on the device before it is queued, with
   the platform's rules: emails become `[email]`; bearer tokens, JWT shaped
   strings, `gt_` keys and long runs of key like characters become `[token]`, with
-  or without a digit, unless the run is a name made of ordinary words with
-  no digit, or a file path made of ordinary words that starts with `/` or
-  ends in a file extension; IPv4 and IPv6 addresses become
+  or without a digit, unless the run is a code name made of ordinary words
+  with no digit (followed by `(` or right after `.` or `::`), or a file path
+  made of ordinary words that starts with `/`, follows a host or file name,
+  or ends in a file extension (a word holds at most one number of up to 4
+  digits, at its end); IPv4 and IPv6 addresses become
   `[ip]`; `/Users/<name>`, `/home/<name>`, `C:\Users\<name>` and
   `C:\Documents and Settings\<name>` become `~`, the whole name, spaces
   included;

@@ -482,9 +482,26 @@ namespace
 	}
 
 	/**
+	 * ^[^0-9]*[0-9]{0,4}$: no digit, or one run of at most 4 digits at the
+	 * end (slot2, Level2, 2026), so an id such as abc123def456 is not a word.
+	 */
+	bool DigitsAreATrailingNumber(const FString& T, int32 From, int32 To)
+	{
+		int32 First = From;
+		while (First < To && !IsDigit(T[First])) ++First;
+		if (To - First > 4) return false;
+		for (int32 Index = First; Index < To; ++Index)
+		{
+			if (!IsDigit(T[Index])) return false;
+		}
+		return true;
+	}
+
+	/**
 	 * Made of words (contract version 7): split on '_' or '-', every part is
-	 * empty or a word part under 32 characters: lowercase, CamelCase, or an
-	 * acronym of 1 to 6 capitals or digits, so BP_Player_Controller_2026 and
+	 * empty or a word part: lowercase under 32 characters, CamelCase of any
+	 * length, or an acronym of 1 to 6 capitals or digits, and outside an
+	 * acronym its digits are one trailing number of at most 4. BP_Player_Controller_2026 and
 	 * _on_slot_gui_input are words.
 	 */
 	bool IsWords(const FString& T, int32 From, int32 To)
@@ -497,8 +514,8 @@ namespace
 				continue;
 			}
 			const int32 Length = Index - PartStart;
-			if (Length >= 32) return false;
-			if (Length > 0 && !IsLowerWord(T, PartStart, Index) && !IsPascalWord(T, PartStart, Index) && !IsShortCaps(T, PartStart, Index))
+			if (Length > 0 && !IsShortCaps(T, PartStart, Index)
+				&& (!((Length < 32 && IsLowerWord(T, PartStart, Index)) || IsPascalWord(T, PartStart, Index)) || !DigitsAreATrailingNumber(T, PartStart, Index)))
 			{
 				return false;
 			}
@@ -507,9 +524,15 @@ namespace
 		return true;
 	}
 
-	/** A name: no digit and no '/', made of words. */
+	/**
+	 * A name: no digit and no '/', made of words, and reads as code: followed
+	 * by '(' or " (", or right after '.' or "::". Quotes are not context.
+	 */
 	bool IsNameRun(const FString& T, int32 From, int32 To)
 	{
+		const bool bCall = (To < T.Len() && Is(T[To], '(')) || (To + 1 < T.Len() && Is(T[To], ' ') && Is(T[To + 1], '('));
+		const bool bMember = (From >= 1 && Is(T[From - 1], '.')) || (From >= 2 && Is(T[From - 2], ':') && Is(T[From - 1], ':'));
+		if (!bCall && !bMember) return false;
 		for (int32 Index = From; Index < To; ++Index)
 		{
 			if (IsDigit(T[Index]) || Is(T[Index], '/')) return false;
@@ -518,16 +541,18 @@ namespace
 	}
 
 	/**
-	 * A path: a run with a '/' whose every piece is empty or under 32
-	 * characters and made of words, that starts with '/' (absolute, res://,
-	 * C:/, /Game/) or is followed by '.' and a letter or digit (a file
-	 * extension). Anything else with a '/' may be a secret and is not kept.
+	 * A path: a run with a '/' whose every piece is made of words, that
+	 * starts with '/' (absolute, res://, C:/, /Game/), comes right after '.'
+	 * (a host or file name), or is followed by '.' and a letter, digit or '['
+	 * (an extension; '[' keeps a second scrub the same). Anything else with a
+	 * '/' may be a secret and is not kept.
 	 */
 	bool IsPathRun(const FString& T, int32 From, int32 To)
 	{
 		const bool bLeadingSlash = Is(T[From], '/');
-		const bool bExtension = To + 1 < T.Len() && Is(T[To], '.') && IsAlnum(T[To + 1]);
-		if (!bLeadingSlash && !bExtension) return false;
+		const bool bAfterDot = From >= 1 && Is(T[From - 1], '.');
+		const bool bExtension = To + 1 < T.Len() && Is(T[To], '.') && (IsAlnum(T[To + 1]) || Is(T[To + 1], '['));
+		if (!bLeadingSlash && !bAfterDot && !bExtension) return false;
 		bool bSlash = false;
 		int32 PieceStart = From;
 		for (int32 Index = From; Index <= To; ++Index)
@@ -538,7 +563,6 @@ namespace
 			}
 			bSlash = bSlash || Index < To;
 			const int32 Length = Index - PieceStart;
-			if (Length >= 32) return false;
 			if (Length > 0 && !IsWords(T, PieceStart, Index))
 			{
 				return false;

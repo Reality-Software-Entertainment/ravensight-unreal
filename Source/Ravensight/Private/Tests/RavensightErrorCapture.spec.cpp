@@ -96,6 +96,11 @@ void FRavensightErrorCaptureSpec::Define()
 				{
 					AddError(FString(Vector.Name) + TEXT(": got '") + Got + TEXT("', expected '") + FString(Vector.Out) + TEXT("'"));
 				}
+				const FString Twice = RavensightErrors::Scrub(Got);
+				if (!Same(Twice, Got))
+				{
+					AddError(FString(Vector.Name) + TEXT(": not idempotent, a second scrub gave '") + Twice + TEXT("'"));
+				}
 				++Count;
 			}
 			TestTrue("fixture has cases", Count > 0);
@@ -106,15 +111,17 @@ void FRavensightErrorCaptureSpec::Define()
 			TestTrue("engine path", Same(RavensightErrors::Scrub(TEXT("Engine/Source/Runtime/Core/Private/Misc/AssertionMacros2.cpp:42")),
 				TEXT("Engine/Source/Runtime/Core/Private/Misc/AssertionMacros2.cpp:42")));
 			TestTrue("secret", Same(RavensightErrors::Scrub(TEXT("k wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY1 x")), TEXT("k [token] x")));
-			TestTrue("a long name part is a token (contract 7)", Same(RavensightErrors::Scrub(TEXT("OnPointerClickHandlerImplementationForTheMenu failed")), TEXT("[token] failed")));
+			TestTrue("a bare name outside a call or member is a token (contract 7)", Same(RavensightErrors::Scrub(TEXT("OnPointerClickHandlerImplementationForTheMenu failed")), TEXT("[token] failed")));
 			TestTrue("a slashed run with no leading slash or extension is a token", Same(RavensightErrors::Scrub(TEXT("cfg ab12cd/ef34gh/ij56kl/mn78op/qr90st/uv12wx")), TEXT("cfg [token]")));
 		});
 
 		It("leaves ordinary text, frames and identifiers without a digit alone", [this]()
 		{
 			const char* const Kept[] = {
-				"on_pointer_click_handler_for_the_menu_screen failed",
-				"OnPointerClick_HandlerImplementation_ForTheMenu failed",
+				"at on_pointer_click_handler_for_the_menu_screen (menu.gd:4)",
+				"at Menu.OnPointerClick_HandlerImplementation_ForTheMenu failed",
+				"at OnPointerClickHandlerImplementationForTheMenu()",
+				"at Menu::on_pointer_click_handler_for_the_menu_screen",
 				"cpp Foo::Bar at 12:30:45",
 				"at onKick (index.js:12:34)",
 				"Kick Off button: TypeError: x is undefined",

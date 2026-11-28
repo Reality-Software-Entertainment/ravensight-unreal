@@ -9,12 +9,15 @@ Error capture contract version 7.
 ### Fixed
 
 * Device scrubbing closes two gaps. A run of 32 or more key like
-  characters with no digit (a mixed-case or base64 secret) is now `[token]`
-  unless it is a name made of ordinary words. A run with slashes is kept as
-  a path only when it starts with `/` or is followed by a file extension, so
-  a secret shaped like a path is now `[token]`. A single name part of 32 or
-  more characters and a relative folder with no extension are now scrubbed
-  too. The shared scrub vectors are version 7.
+  characters with no digit (a mixed-case or base64 secret, or words joined
+  by `_` or `-`) is now `[token]` unless it is a code name made of ordinary
+  words: followed by `(` or ` (`, or right after `.` or `::`. A run with
+  slashes is kept as a path only when it starts with `/`, follows a host or
+  file name, or is followed by a file extension, and only when no piece
+  looks like an id (a word holds at most one number of up to 4 digits, at
+  its end), so a secret shaped like a path is now `[token]`. A bare name
+  outside a call or member and a relative folder with no extension are now
+  scrubbed too. The shared scrub vectors are version 7.
 * A `UE_LOG` line at `Error` and a failed `ensure` are now sent with
   `rs_severity` `error`, matching the Godot SDK and the contract; 0.6.0 and
   earlier sent `warning`. `Fatal` stays `critical`.
