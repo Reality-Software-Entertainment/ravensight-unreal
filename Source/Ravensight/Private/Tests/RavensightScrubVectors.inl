@@ -69,3 +69,5 @@
 { TEXT("path piece with a leading underscore is a token"), TEXT("at /__init__/game2/scripts/inventory_slot.gd:3"), TEXT("at [token].gd:3") },
 { TEXT("home folder inside a long path, home rule first"), TEXT("at /Users/jo2b9x/Projects/game/scripts/player_controller.gd:3"), TEXT("at ~/Projects/game/scripts/player_controller.gd:3") },
 { TEXT("windows home after a digit"), TEXT("x 1C:\\Users\\ann\\game\\a.gd"), TEXT("x 1~\\game\\a.gd") },
+{ TEXT("url userinfo up to the last at sign"), TEXT("GET https://user:pa@ss@host.example/x"), TEXT("GET https://host.example/x") },
+{ TEXT("empty home folder name before a long run"), TEXT("at C:\\Users\\/ab12cd/ef34gh/ij56kl/mn78op/qr90st(x)"), TEXT("at ~[token](x)") },

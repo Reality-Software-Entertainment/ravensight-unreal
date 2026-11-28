@@ -23,7 +23,10 @@ Error capture contract version 7.
   A `(` followed by a combining mark is not a call, so the name before it
   is scrubbed. A Windows home folder right after a digit (`1C:\Users\ann`)
   is now `~` too, and the scrub rules run in the server's order, long runs
-  last. The shared scrub vectors are version 7 (68 cases).
+  last. The shared scrub vectors are version 7 (70 cases).
+* A URL loses its `user:password@` up to the last `@` before the path
+  (`https://user:pa@ss@host` keeps only the host), and an empty home folder
+  name (`C:\Users\/...`) becomes `~` too, as on the server.
 * A `UE_LOG` line at `Error` and a failed `ensure` are now sent with
   `rs_severity` `error`, matching the Godot SDK and the contract; 0.6.0 and
   earlier sent `warning`. `Fatal` stays `critical`.

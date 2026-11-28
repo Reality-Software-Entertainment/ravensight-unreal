@@ -125,16 +125,19 @@ namespace
 			Index += 3;
 			const int32 SchemeEnd = Index;
 
-			// user:password@ before the host.
+			// user:password@ before the host, up to the LAST '@' before the
+			// path, as the server's (?:[^\s/?#'"<>]*@)? does. One linear scan.
 			int32 Probe = Index;
+			int32 LastAt = -1;
 			while (Probe < Text.Len() && !IsSpace(Text[Probe]) && !Is(Text[Probe], '/') && !Is(Text[Probe], '?')
-				&& !Is(Text[Probe], '#') && !Is(Text[Probe], '@') && !IsQuoteOrAngle(Text[Probe]))
+				&& !Is(Text[Probe], '#') && !IsQuoteOrAngle(Text[Probe]))
 			{
+				if (Is(Text[Probe], '@')) LastAt = Probe;
 				++Probe;
 			}
-			if (Probe < Text.Len() && Is(Text[Probe], '@'))
+			if (LastAt >= 0)
 			{
-				Index = Probe + 1;
+				Index = LastAt + 1;
 			}
 
 			const int32 PathStart = Index;
@@ -312,9 +315,8 @@ namespace
 				return -1;
 			}
 			++Index;
-			const int32 NameStart = Index;
+			// The name may be empty (C:\Users\/...), as the server's [^...]* allows.
 			while (Index < Text.Len() && IsHomeNameChar(Text[Index])) ++Index;
-			if (Index == NameStart) return -1;
 			Out = TEXT("~");
 			return Index;
 		});
@@ -325,9 +327,8 @@ namespace
 			if (At(Windows, Start, "/Users/", false)) Index = Start + 7;
 			else if (At(Windows, Start, "/home/", false)) Index = Start + 6;
 			if (Index < 0) return -1;
-			const int32 NameStart = Index;
+			// The name may be empty (C:\Users\/...), as the server's [^...]* allows.
 			while (Index < Windows.Len() && IsHomeNameChar(Windows[Index])) ++Index;
-			if (Index == NameStart) return -1;
 			Out = TEXT("~");
 			return Index;
 		});

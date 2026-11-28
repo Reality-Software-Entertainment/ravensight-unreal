@@ -9,6 +9,7 @@
 
 #include "Misc/AutomationTest.h"
 #include "RavensightErrorCapture.h"
+#include "RavensightScrubVectorsMeta.inl"
 
 #if WITH_DEV_AUTOMATION_TESTS
 
@@ -104,6 +105,8 @@ void FRavensightErrorCaptureSpec::Define()
 				++Count;
 			}
 			TestTrue("fixture has cases", Count > 0);
+			TestEqual("fixture version", RavensightScrubVectorsVersion, 7);
+			TestTrue("fixture has at least 70 cases", RavensightScrubVectorsCount >= 70 && Count == RavensightScrubVectorsCount);
 		});
 
 		It("keeps file paths with digits but not secrets with slashes", [this]()
