@@ -446,7 +446,11 @@ namespace
 			}
 			int32 LocalStart = At_;
 			while (LocalStart > Copied && IsEmailLocal(Text[LocalStart - 1])) --LocalStart;
-			if (LocalStart == At_)
+			// Version 7's rule exactly: an address starts only where the
+			// character before, in the original text, is not a local part
+			// character, so never right after a match (the glued pass after
+			// the long runs takes those).
+			if (LocalStart == At_ || (LocalStart > 0 && IsEmailLocal(Text[LocalStart - 1])))
 			{
 				continue;
 			}
@@ -462,6 +466,42 @@ namespace
 		}
 		Out += Slice(Text, Copied, Text.Len());
 		return Out;
+	}
+
+	/**
+	 * Glued emails (contract version 8), after the long runs: at the end of
+	 * every [email], an address that starts right there becomes [email] too,
+	 * as many times in a row as one is found. It starts only at an [email],
+	 * so it is linear.
+	 */
+	FString ScrubGluedEmails(const FString& Text)
+	{
+		return ReplaceAll(Text, [&Text](int32 Start, FString& Out) -> int32
+		{
+			if (!At(Text, Start, "[email]", false))
+			{
+				return -1;
+			}
+			int32 End = Start + 7;
+			int32 Count = 0;
+			for (;;)
+			{
+				int32 Local = End;
+				while (Local < Text.Len() && IsEmailLocal(Text[Local])) ++Local;
+				if (Local == End || Local >= Text.Len() || !Is(Text[Local], '@')) break;
+				const int32 Next = EmailDomainEnd(Text, Local + 1);
+				if (Next < 0) break;
+				End = Next;
+				++Count;
+			}
+			if (Count == 0)
+			{
+				return -1;
+			}
+			Out = FString();
+			for (int32 Index = 0; Index <= Count; ++Index) Out += TEXT("[email]");
+			return End;
+		});
 	}
 
 	/** A home folder is the whole segment up to the next slash, quote, <, >,
@@ -553,7 +593,7 @@ namespace
 
 	bool WordEnd(const FString& Text, int32 Index) { return Index >= Text.Len() || !IsWord(Text[Index]); }
 
-	/** \b([0-9a-f]{1,4}:){7}[0-9a-f]{1,4}\b with a digit, as the server's expression. */
+	/** \b([0-9a-f]{1,4}:){7}[0-9a-f]{1,4}\b, digit or not, as the server's expression. */
 	FString ScrubIpv6Full(const FString& Text)
 	{
 		return ReplaceAll(Text, [&Text](int32 Start, FString& Out) -> int32
@@ -575,7 +615,7 @@ namespace
 				}
 			}
 			if (!WordEnd(Text, Index)) return -1;
-			Out = HasDigit(Text, Start, Index) ? FString(TEXT("[ip]")) : Slice(Text, Start, Index);
+			Out = TEXT("[ip]"); // eight groups are an address, digit or not (contract version 8)
 			return Index;
 		});
 	}
@@ -939,6 +979,7 @@ namespace RavensightErrors
 		Out = ScrubIpv4(Out);
 		Out = ScrubIpv6(Out);
 		Out = ScrubLongRuns(Out);
+		Out = ScrubGluedEmails(Out);
 		Out = ScrubIpv6Mapped(Out);
 		return ScrubUrlsLast(Out);
 	}

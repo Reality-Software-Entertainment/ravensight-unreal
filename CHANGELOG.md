@@ -15,14 +15,19 @@ Error capture scrub contract version 8.
   another URL's path loses its `user:password@`.
 * IPv6 short forms that end in an IPv4 address (`::ffff:1.2.3.4`,
   `::1.2.3.4`) and runs of colons before an address (`::::1`) become one
-  `[ip]`. The IPv6 rules now follow the server's matching exactly.
+  `[ip]`, and a full eight-group address is `[ip]` with or without a
+  digit. The IPv6 rules now follow the server's matching.
+* An email address glued to the end of one already scrubbed
+  (`a@b.com+c@d.com`) becomes `[email]` too, as on the server. The email
+  rule itself now matches version 7's exactly: an address never starts
+  right after another one.
 * Whitespace is the server's: a no-break space or an ideographic space ends
   a URL query, and `Bearer` followed by a no-break space is still a token.
 * Every scrub rule is linear: a long line of `a.`, `a-`, `eyJ-` or similar
   text no longer takes seconds (the URL and JWT rules rescanned a run from
   every start).
 * `Source/Ravensight/Private/Tests/Fixtures/scrub-vectors.json` is version
-  8 (110 cases), and the spec runs its 45 timing cases: 100,000 characters
+  8 (132 cases), and the spec runs its 51 timing cases: 100,000 characters
   each, scrubbed inside the 3 second limit. The generator writes them to
   `RavensightScrubTiming.inl` and now writes characters outside the BMP.
 

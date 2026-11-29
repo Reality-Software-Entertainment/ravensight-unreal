@@ -108,7 +108,7 @@ void FRavensightErrorCaptureSpec::Define()
 			}
 			TestTrue("fixture has cases", Count > 0);
 			TestEqual("fixture version", RavensightScrubVectorsVersion, 8);
-			TestTrue("fixture has at least 110 cases", RavensightScrubVectorsCount >= 110 && Count == RavensightScrubVectorsCount);
+			TestTrue("fixture has exactly 132 cases", RavensightScrubVectorsCount == 132 && Count == RavensightScrubVectorsCount);
 		});
 
 		It("scrubs every shared timing case in bounded time (contract version 8)", [this]()
@@ -139,7 +139,7 @@ void FRavensightErrorCaptureSpec::Define()
 				TestTrue("timing case produced text", Out.Len() > 0);
 				++Count;
 			}
-			TestTrue("every timing case ran", Count == RavensightScrubTimingCount && Count >= 45);
+			TestTrue("every timing case ran", Count == RavensightScrubTimingCount && Count == 51);
 		});
 
 		It("keeps file paths with digits but not secrets with slashes", [this]()

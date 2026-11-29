@@ -17,8 +17,8 @@ this file records the combined candidate.
 
 ## 0.6.2 scrub contract version 8 (November 29, 2026)
 
-Branch `feat/r16-scrub8`. The fixture is version 8 (110 cases, 45 timing cases).
-On the version 7 code 18 cases failed (URLs after `_` or a digit, nested
+Branch `feat/r16-scrub8`. The fixture is version 8 (132 cases, 51 timing cases).
+On the version 7 code at least 18 cases failed (URLs after `_` or a digit, nested
 userinfo, a query after a URL with no letter scheme, Unicode spaces, IPv6
 forms ending in an IPv4 address or after extra colons) and at least 7 timing
 cases took over 3 seconds (`a.`, `x@a.1`, `a-`, `a+`, `eyJa.`, `eyJ-`,
