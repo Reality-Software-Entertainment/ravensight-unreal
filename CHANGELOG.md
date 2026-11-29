@@ -2,6 +2,23 @@
 
 All notable changes to this plugin are documented here.
 
+## Unreleased
+
+### Changed
+
+* Screenshot uploads only go to Ravensight's own file host (or today's
+  storage host until the switch), and are refused before sending
+  otherwise, with the existing `invalid_upload` error. The check is the
+  shared upload host check, version 1: an exact `https://` address with a
+  plain host name, no user name, port, fragment, backslash, space or
+  letter outside ASCII. It runs every shared case in the editor and in the
+  engine-free host check.
+* Uploads never follow a redirect on purpose: any answer outside 2xx is
+  `upload_failed`. The engine's HTTP module follows redirects by itself on
+  every platform with no per-request switch, so an upload that the module
+  reports ended at another address is also `upload_failed` and is never
+  finalized (Unreal Engine 5.4 or newer).
+
 ## [0.6.1] - 2026-11-28
 
 Error capture contract version 7.

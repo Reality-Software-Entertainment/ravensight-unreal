@@ -45,12 +45,24 @@ public:
 		TrackingDisabledSources.Add(Source);
 	}
 
+	UFUNCTION()
+	void HandleReportResult(const FString& Handle, const FString& Status, const FString& ReportId, const FString& Error)
+	{
+		++ReportCalls;
+		LastReportStatus = Status;
+		LastReportError = Error;
+	}
+
 	TArray<FString> FlushFailedReasons;
 	TArray<FString> TrackingDisabledSources;
 
 	int32 FeedbackCalls = 0;
 	bool bLastFeedbackSuccess = false;
 	FString LastFeedbackReason;
+
+	int32 ReportCalls = 0;
+	FString LastReportStatus;
+	FString LastReportError;
 
 	int32 SuggestionCalls = 0;
 	bool bLastSuggestionsSuccess = false;

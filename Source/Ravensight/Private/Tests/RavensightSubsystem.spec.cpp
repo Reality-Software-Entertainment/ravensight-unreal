@@ -91,16 +91,17 @@ namespace
 	class FRavensightFakeResponse final : public IHttpResponse
 	{
 	public:
-		FRavensightFakeResponse(int32 InCode, const FString& InBody)
+		FRavensightFakeResponse(int32 InCode, const FString& InBody, const FString& InEffectiveUrl = FString())
 			: Code(InCode)
 			, Body(InBody)
+			, EffectiveUrl(InEffectiveUrl)
 		{
 			const FTCHARToUTF8 Utf8(*Body);
 			Content.Append(reinterpret_cast<const uint8*>(Utf8.Get()), Utf8.Length());
 		}
 
 		virtual const FString& GetURL() const override { return Url; }
-		virtual const FString& GetEffectiveURL() const override { return Url; }
+		virtual const FString& GetEffectiveURL() const override { return EffectiveUrl; }
 		virtual EHttpRequestStatus::Type GetStatus() const override { return EHttpRequestStatus::Succeeded; }
 		virtual EHttpFailureReason GetFailureReason() const override { return EHttpFailureReason::None; }
 		virtual FString GetURLParameter(const FString& /*ParameterName*/) const override { return FString(); }
@@ -121,6 +122,7 @@ namespace
 		int32 Code = 0;
 		FString Body;
 		FString Url;
+		FString EffectiveUrl;
 		TArray<uint8> Content;
 	};
 
@@ -339,8 +341,8 @@ BEGIN_DEFINE_SPEC(
 	/** Shuts one game instance down, which deinitializes its subsystem, and destroys its world. */
 	void StopInstance(URavensightSubsystem* Subsystem);
 
-	/** Answers a recorded request as the server would. */
-	void Answer(const FHttpRequestPtr& Request, int32 Code, const FString& Body);
+	/** Answers a recorded request as the server would. EffectiveUrl, when set, is where the HTTP module says the request ended. */
+	void Answer(const FHttpRequestPtr& Request, int32 Code, const FString& Body, const FString& EffectiveUrl = FString());
 
 	/** Binds the listener to a subsystem's feedback and suggestion delegates. */
 	void Listen(URavensightSubsystem* Subsystem);
@@ -380,9 +382,9 @@ void FRavensightSubsystemSpec::StopInstance(URavensightSubsystem* Subsystem)
 	GameInstance->RemoveFromRoot();
 }
 
-void FRavensightSubsystemSpec::Answer(const FHttpRequestPtr& Request, int32 Code, const FString& Body)
+void FRavensightSubsystemSpec::Answer(const FHttpRequestPtr& Request, int32 Code, const FString& Body, const FString& EffectiveUrl)
 {
-	const FHttpResponsePtr Response = MakeShared<FRavensightFakeResponse>(Code, Body);
+	const FHttpResponsePtr Response = MakeShared<FRavensightFakeResponse>(Code, Body, EffectiveUrl);
 	Request->OnProcessRequestComplete().ExecuteIfBound(Request, Response, true);
 }
 
@@ -1661,12 +1663,12 @@ void FRavensightSubsystemSpec::Define()
             TestEqual(TEXT("create"), Requests.Last()->GetVerb(), FString(TEXT("POST")));
             TestEqual(TEXT("pinned session"), Requests.Last()->GetHeader(TEXT("X-Session-Token")), FString(TEXT("tok_spec")));
             Answer(Requests.Last(),201,TEXT("{\"id\":\"0123456789abcdef01234567\",\"status\":\"pending\"}"));
-            Answer(Requests.Last(),200,TEXT("{\"url\":\"https://storage.test/\",\"fields\":{\"key\":\"staging/test\"}}"));
-            TestEqual(TEXT("storage"),Requests.Last()->GetURL(),FString(TEXT("https://storage.test/")));
+            Answer(Requests.Last(),200,TEXT("{\"url\":\"https://files.ravensight.io/reports/\",\"fields\":{\"key\":\"staging/test\"}}"));
+            TestEqual(TEXT("storage"),Requests.Last()->GetURL(),FString(TEXT("https://files.ravensight.io/reports/")));
             TestTrue(TEXT("no session"),Requests.Last()->GetHeader(TEXT("X-Session-Token")).IsEmpty());
             TestTrue(TEXT("no ingest key"),Requests.Last()->GetHeader(TEXT("X-API-Key")).IsEmpty());
             TestTrue(TEXT("binary content"),Requests.Last()->GetContent().Contains(137));
-            Answer(Requests.Last(),204,TEXT(""));
+            Answer(Requests.Last(),204,TEXT(""),TEXT("https://files.ravensight.io/reports/"));
             TestTrue(TEXT("finalize"),Requests.Last()->GetURL().EndsWith(TEXT("/finalize")));
             Answer(Requests.Last(),202,TEXT("{\"id\":\"0123456789abcdef01234567\",\"status\":\"processing\"}"));
             Subsystem->SubmitReport(Handle); TestEqual(TEXT("retry polls"),Requests.Last()->GetVerb(),FString(TEXT("GET")));
@@ -1681,6 +1683,61 @@ void FRavensightSubsystemSpec::Define()
             const FString Handle=Subsystem->PrepareReport(TEXT("stable-id"),TEXT("message"),TEXT("bug"),Empty);
             Subsystem->SetTrackingEnabled(false); const int32 Before=Requests.Num(); Subsystem->SubmitReport(Handle);
             TestEqual(TEXT("no request"),Requests.Num(),Before);
+        });
+        It("refuses an upload address outside the upload host check with nothing sent", [this]()
+        {
+            const TCHAR* Refused[] = {
+                TEXT("http://files.ravensight.io/reports/"), TEXT("https://user:secret@files.ravensight.io/reports/"), TEXT("x"),
+                TEXT("https://storage.example.test/"), TEXT("https://files.ravensight.io.example.com/"),
+                TEXT("https://files.ravensight.io:443/reports/"), TEXT("https://files.ravensight.io./reports/"),
+                TEXT("https://a.files.ravensight.io/"), TEXT("https://files.ravensight.io/reports/#x"),
+                TEXT("https://f\u0456les.ravensight.io/reports/") };
+            auto* Subsystem = StartReady();
+            Subsystem->OnReportResult.AddDynamic(Listener, &URavensightSpecListener::HandleReportResult);
+            const TArray<uint8> Image = {137,80,78,71,0,1,2};
+            int32 Index = 0;
+            for (const TCHAR* Url : Refused)
+            {
+                Listener->LastReportError.Reset();
+                const FString Handle = Subsystem->PrepareReport(FString::Printf(TEXT("refused-report-%d"), ++Index), TEXT("Door blocked"), TEXT("bug"), Image);
+                TestFalse(TEXT("prepared"), Handle.IsEmpty());
+                Subsystem->SubmitReport(Handle);
+                Answer(Requests.Last(),201,TEXT("{\"id\":\"0123456789abcdef01234567\",\"status\":\"pending\"}"));
+                TestTrue(TEXT("asks for the upload"),Requests.Last()->GetURL().EndsWith(TEXT("/upload")));
+                const int32 Before = Requests.Num();
+                TSharedRef<FJsonObject> Grant = MakeShared<FJsonObject>();
+                Grant->SetStringField(TEXT("url"), Url); Grant->SetObjectField(TEXT("fields"), MakeShared<FJsonObject>());
+                FString GrantText; const auto Writer = TJsonWriterFactory<TCHAR>::Create(&GrantText); FJsonSerializer::Serialize(Grant, Writer);
+                Answer(Requests.Last(),200,GrantText);
+                TestEqual(*FString::Printf(TEXT("nothing sent for %s"), Url),Requests.Num(),Before);
+                TestEqual(*FString::Printf(TEXT("invalid_upload for %s"), Url),Listener->LastReportError,FString(TEXT("invalid_upload")));
+            }
+        });
+        It("treats a redirect on the upload as a failed upload and never finalizes", [this]()
+        {
+            auto* Subsystem = StartReady();
+            Subsystem->OnReportResult.AddDynamic(Listener, &URavensightSpecListener::HandleReportResult);
+            const TArray<uint8> Image = {137,80,78,71,0,1,2};
+            const FString Handle = Subsystem->PrepareReport(TEXT("stable-report"), TEXT("Door blocked"), TEXT("bug"), Image);
+            Subsystem->SubmitReport(Handle);
+            Answer(Requests.Last(),201,TEXT("{\"id\":\"0123456789abcdef01234567\",\"status\":\"pending\"}"));
+            Answer(Requests.Last(),200,TEXT("{\"url\":\"https://files.ravensight.io/reports/\",\"fields\":{}}"));
+            TestEqual(TEXT("upload sent"),Requests.Last()->GetURL(),FString(TEXT("https://files.ravensight.io/reports/")));
+            int32 Before = Requests.Num();
+            Answer(Requests.Last(),302,TEXT(""));
+            TestEqual(TEXT("a 3xx is a failed upload"),Listener->LastReportError,FString(TEXT("upload_failed")));
+            TestEqual(TEXT("no finalize after a 3xx"),Requests.Num(),Before);
+
+            // The HTTP module followed a redirect on its own: a 2xx that ended elsewhere.
+            Listener->LastReportError.Reset();
+            Subsystem->SubmitReport(Handle);
+            Answer(Requests.Last(),200,TEXT("{\"id\":\"0123456789abcdef01234567\",\"status\":\"pending\"}"));
+            TestTrue(TEXT("asks again"),Requests.Last()->GetURL().EndsWith(TEXT("/upload")));
+            Answer(Requests.Last(),200,TEXT("{\"url\":\"https://files.ravensight.io/reports/\",\"fields\":{}}"));
+            Before = Requests.Num();
+            Answer(Requests.Last(),204,TEXT(""),TEXT("https://example.com/elsewhere"));
+            TestEqual(TEXT("a followed redirect is a failed upload"),Listener->LastReportError,FString(TEXT("upload_failed")));
+            TestEqual(TEXT("no finalize after a followed redirect"),Requests.Num(),Before);
         });
     });
 

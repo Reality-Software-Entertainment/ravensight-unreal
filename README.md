@@ -1126,6 +1126,14 @@ opt-out, shutdown and synthetic playtest sessions prevent submission. Weak callb
 reject stale responses. Storage uploads use fresh HTTPS multipart requests without
 API, session or playtest credentials. No automatic retries or polling occur.
 
+Screenshot uploads only go to Ravensight's own file host (or today's storage host until
+the switch), and any other address is refused before anything is sent, with
+`invalid_upload`. Uploads never follow a redirect on purpose: any answer outside 2xx is
+`upload_failed`. The engine's HTTP module follows redirects on its own on every platform
+and has no per-request switch to stop it, so an upload the module reports as having ended
+at another address is also `upload_failed` and is never finalized (Unreal Engine 5.4 or
+newer; on older engines only the check before sending applies).
+
 Screenshot reports reserve 20,001 weighted events; text-only reports use 1 event.
 Processing and refunds are server-authoritative. A transport error is not proof that
 nothing was charged: poll or cancel the retained handle. Server support requires Player
