@@ -2,6 +2,30 @@
 
 All notable changes to this plugin are documented here.
 
+## [0.6.2] - 2026-11-29
+
+Error capture scrub contract version 8.
+
+### Fixed
+
+* A URL loses its query and fragment wherever it sits: after the other
+  rules, a last pass takes the scheme as the whole word before `://`, so
+  `1.https://`, `9https://`, `x_https://`, a scheme joined to a letter
+  outside ASCII and a placeholder before `://` count too. A URL nested in
+  another URL's path loses its `user:password@`.
+* IPv6 short forms that end in an IPv4 address (`::ffff:1.2.3.4`,
+  `::1.2.3.4`) and runs of colons before an address (`::::1`) become one
+  `[ip]`. The IPv6 rules now follow the server's matching exactly.
+* Whitespace is the server's: a no-break space or an ideographic space ends
+  a URL query, and `Bearer` followed by a no-break space is still a token.
+* Every scrub rule is linear: a long line of `a.`, `a-`, `eyJ-` or similar
+  text no longer takes seconds (the URL and JWT rules rescanned a run from
+  every start).
+* `Source/Ravensight/Private/Tests/Fixtures/scrub-vectors.json` is version
+  8 (110 cases), and the spec runs its 45 timing cases: 100,000 characters
+  each, scrubbed inside the 3 second limit. The generator writes them to
+  `RavensightScrubTiming.inl` and now writes characters outside the BMP.
+
 ## [0.6.1] - 2026-11-28
 
 Error capture contract version 7.
