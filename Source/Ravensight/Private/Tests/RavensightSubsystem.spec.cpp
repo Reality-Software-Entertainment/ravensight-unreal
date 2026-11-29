@@ -1779,7 +1779,8 @@ void FRavensightSubsystemSpec::Define()
 			if (!TestEqual(TEXT("one error"), Errors.Num(), 1)) return;
 			TestEqual(TEXT("kind"), Errors[0]->GetStringField(TEXT("rs_kind")), FString(TEXT("error")));
 			TestEqual(TEXT("source"), Errors[0]->GetStringField(TEXT("rs_source")), FString(TEXT("log")));
-			TestEqual(TEXT("severity"), Errors[0]->GetStringField(TEXT("rs_severity")), FString(TEXT("warning")));
+			// A log line at Error is severity error, as the Godot SDK sends for an engine ERROR line (0.6.1).
+			TestEqual(TEXT("severity"), Errors[0]->GetStringField(TEXT("rs_severity")), FString(TEXT("error")));
 			TestEqual(TEXT("type"), Errors[0]->GetStringField(TEXT("rs_error_type")), FString(TEXT("LogTemp")));
 			TestEqual(TEXT("scrubbed"), Errors[0]->GetStringField(TEXT("rs_message")), FString(TEXT("Boot door 7 failed for [email]")));
 			TestFalse(TEXT("no trail with the switch off"), Errors[0]->HasField(TEXT("rs_trail")));
