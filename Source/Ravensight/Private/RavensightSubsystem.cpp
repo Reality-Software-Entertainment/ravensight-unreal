@@ -199,6 +199,10 @@ void URavensightSubsystem::Deinitialize()
 	StopTimers();
 	StopHealthSampling();
 	StopErrorCapture(true);
+	PositionSampler.Dispose();
+	PositionGetter.Reset();
+	PositionDelegate.Unbind();
+	SyncPositionTicker();
 	UnbindApplicationDelegates();
 	EndBackgroundTask();
 
@@ -958,6 +962,164 @@ bool URavensightSubsystem::OnErrorTick(float /*DeltaTime*/)
 	return true;
 }
 
+// --- Sampled positions ------------------------------------------------------
+
+bool URavensightSubsystem::SamplePositions(TFunction<TOptional<FRavensightPosition>()> GetPosition)
+{
+	if (!GetPosition || bShuttingDown || PositionSampler.IsDisposed())
+	{
+		return false;
+	}
+	PositionGetter = MoveTemp(GetPosition);
+	PositionDelegate.Unbind();
+	PositionSampler.SetHasGetter(true, FPlatformTime::Seconds());
+	SyncPositionTicker();
+	return true;
+}
+
+bool URavensightSubsystem::SamplePositionsWithDelegate(FRavensightPositionDelegate GetPosition)
+{
+	if (!GetPosition.IsBound() || bShuttingDown || PositionSampler.IsDisposed())
+	{
+		return false;
+	}
+	PositionGetter.Reset();
+	PositionDelegate = GetPosition;
+	PositionSampler.SetHasGetter(true, FPlatformTime::Seconds());
+	SyncPositionTicker();
+	return true;
+}
+
+void URavensightSubsystem::StopSamplingPositions()
+{
+	PositionGetter.Reset();
+	PositionDelegate.Unbind();
+	PositionSampler.SetHasGetter(false, FPlatformTime::Seconds());
+	SyncPositionTicker();
+}
+
+bool URavensightSubsystem::IsSamplingPositions() const
+{
+	return PositionSampler.IsRunning();
+}
+
+int32 URavensightSubsystem::GetPositionSampleInterval() const
+{
+	return PositionSampler.GetInterval();
+}
+
+void URavensightSubsystem::ApplyPositionSamplingAnswer(const TSharedPtr<FJsonObject>& Answer)
+{
+	// Every answer says it again: absent, a string, 1 or any other value is off.
+	bool bPresent = false;
+	double Seconds = 0.0;
+	const TSharedPtr<FJsonObject>* Sampling = nullptr;
+	if (Answer.IsValid() && Answer->TryGetObjectField(TEXT("positionSampling"), Sampling) && Sampling && Sampling->IsValid())
+	{
+		const TSharedPtr<FJsonValue> Value = (*Sampling)->TryGetField(TEXT("intervalSeconds"));
+		if (Value.IsValid() && Value->Type == EJson::Number)
+		{
+			bPresent = true;
+			Seconds = Value->AsNumber();
+		}
+	}
+	PositionSampler.SetInterval(RavensightPositions::IntervalFromAnswer(bPresent, Seconds), FPlatformTime::Seconds());
+	SyncPositionTicker();
+}
+
+void URavensightSubsystem::SyncPositionTicker()
+{
+	const bool bWant = PositionSampler.IsRunning() && !bShuttingDown;
+	if (bWant && !PositionTickerHandle.IsValid())
+	{
+		// A few times a second; the sampler decides when an interval has passed.
+		PositionTickerHandle = FTSTicker::GetCoreTicker().AddTicker(
+			FTickerDelegate::CreateUObject(this, &URavensightSubsystem::OnPositionTick), 0.25f);
+	}
+	else if (!bWant && PositionTickerHandle.IsValid())
+	{
+		FTSTicker::GetCoreTicker().RemoveTicker(PositionTickerHandle);
+		PositionTickerHandle.Reset();
+	}
+}
+
+bool URavensightSubsystem::OnPositionTick(float /*DeltaTime*/)
+{
+	if (bShuttingDown || !PositionSampler.IsRunning())
+	{
+		PositionTickerHandle.Reset();
+		return false;
+	}
+	TickPositionSampling(FPlatformTime::Seconds());
+	return true;
+}
+
+bool URavensightSubsystem::TickPositionSampling(double InNowSeconds)
+{
+	if (!PositionSampler.ConsumeDue(InNowSeconds))
+	{
+		return false;
+	}
+	return SamplePositionNow();
+}
+
+bool URavensightSubsystem::SamplePositionNow()
+{
+	if (!bInitialized || bNoKey || bStoppedForRun || bShuttingDown || bKeyRefused || bAppInBackground
+		|| !Queue.IsActive() || !CurrentGate().bAllowEnqueue)
+	{
+		return false;
+	}
+	if (!PositionSampler.HasRoom(SessionEpoch))
+	{
+		return false;
+	}
+
+	TOptional<FRavensightPosition> Position;
+	if (PositionGetter)
+	{
+		Position = PositionGetter();
+	}
+	else
+	{
+		double X = 0.0;
+		double Y = 0.0;
+		FString Level;
+		if (!PositionDelegate.IsBound())
+		{
+			if (PositionSampler.ClaimGetterWarning())
+			{
+				UE_LOG(LogRavensight, Warning,
+					TEXT("SamplePositions: the position delegate is no longer bound; no sample sent (further misses are not logged)."));
+			}
+			return false;
+		}
+		if (PositionDelegate.Execute(X, Y, Level))
+		{
+			Position = FRavensightPosition(X, Y, Level);
+		}
+	}
+
+	if (!Position.IsSet())
+	{
+		return false;
+	}
+	if (!RavensightPositions::IsUsable(Position.GetValue()))
+	{
+		if (PositionSampler.ClaimShapeWarning())
+		{
+			UE_LOG(LogRavensight, Warning,
+				TEXT("SamplePositions: the getter must give finite X and Y and a level name, or nothing; no sample sent (further bad positions are not logged)."));
+		}
+		return false;
+	}
+
+	const FRavensightPosition& Sample = Position.GetValue();
+	SendTyped(RavensightTyped::BuildPosition(Sample.X, Sample.Y, Sample.Level));
+	PositionSampler.CountSample(SessionEpoch);
+	return true;
+}
+
 // --- Health sampling --------------------------------------------------------
 
 void URavensightSubsystem::StartHealthSampling()
@@ -1498,6 +1660,7 @@ void URavensightSubsystem::HandleSettingsResponse(FHttpRequestPtr Request, FHttp
 			return;
 		}
 		ApplyErrorCaptureAnswer(Parsed);
+		ApplyPositionSamplingAnswer(Parsed);
 		break;
 	}
 
@@ -1703,6 +1866,7 @@ void URavensightSubsystem::HandleSessionResponse(FHttpRequestPtr Request, FHttpR
 			}
 			SetStatusReason(FString());
 			ApplyErrorCaptureAnswer(Parsed);
+			ApplyPositionSamplingAnswer(Parsed);
 
 			Log(TEXT("session ready"));
 			OnSessionReady.Broadcast();
@@ -2287,6 +2451,9 @@ void URavensightSubsystem::OnApplicationWillDeactivate()
 
 void URavensightSubsystem::OnApplicationWillEnterBackground()
 {
+	// No position is sampled while the app is away, on any platform.
+	bAppInBackground = true;
+
 	if (!bInitialized || !bStarted || !Queue.IsActive() || bStoppedForRun)
 	{
 		return;
@@ -2325,6 +2492,8 @@ void URavensightSubsystem::OnApplicationWillEnterBackground()
 
 void URavensightSubsystem::OnApplicationEnteredForeground()
 {
+	bAppInBackground = false;
+
 	if (!bInitialized)
 	{
 		return;
