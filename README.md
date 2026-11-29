@@ -368,10 +368,11 @@ What is sent, and what never is:
   made of ordinary words that starts with `/` or ends in a real file
   extension (a dot and 1 to 6 letters or digits). Every word is under 32
   characters and holds at most one number of up to 4 digits, at its end; IPv4 and IPv6 addresses become
-  `[ip]`; `/Users/<name>`, `/home/<name>`, `C:\Users\<name>` and
+  `[ip]`, IPv6 short forms included (`::1`, `fe80::1`, `::ffff:1.2.3.4`); `/Users/<name>`, `/home/<name>`, `C:\Users\<name>` and
   `C:\Documents and Settings\<name>` become `~`, the whole name, spaces
   included;
-  a URL loses its credentials, query and fragment. Your own `TrackError`
+  a URL loses its credentials, query and fragment, even when it is joined
+  to the word before it (scrub contract version 8). Your own `TrackError`
   calls are sent as you wrote them and scrubbed by the server.
 * Never the plugin's own lines (`LogRavensight`), and never a line about its
   own requests to the API host.
