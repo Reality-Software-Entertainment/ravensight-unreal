@@ -125,16 +125,19 @@ namespace
 			Index += 3;
 			const int32 SchemeEnd = Index;
 
-			// user:password@ before the host.
+			// user:password@ before the host, up to the LAST '@' before the
+			// path, as the server's (?:[^\s/?#'"<>]*@)? does. One linear scan.
 			int32 Probe = Index;
+			int32 LastAt = -1;
 			while (Probe < Text.Len() && !IsSpace(Text[Probe]) && !Is(Text[Probe], '/') && !Is(Text[Probe], '?')
-				&& !Is(Text[Probe], '#') && !Is(Text[Probe], '@') && !IsQuoteOrAngle(Text[Probe]))
+				&& !Is(Text[Probe], '#') && !IsQuoteOrAngle(Text[Probe]))
 			{
+				if (Is(Text[Probe], '@')) LastAt = Probe;
 				++Probe;
 			}
-			if (Probe < Text.Len() && Is(Text[Probe], '@'))
+			if (LastAt >= 0)
 			{
-				Index = Probe + 1;
+				Index = LastAt + 1;
 			}
 
 			const int32 PathStart = Index;
@@ -293,7 +296,8 @@ namespace
 	{
 		const FString Windows = ReplaceAll(Text, [&Text](int32 Start, FString& Out) -> int32
 		{
-			if (!IsAlpha(Text[Start]) || !WordStart(Text, Start) || Start + 2 >= Text.Len() || !Is(Text[Start + 1], ':'))
+			// No word boundary before the drive letter: 1C:\Users\ann loses ann too.
+			if (!IsAlpha(Text[Start]) || Start + 2 >= Text.Len() || !Is(Text[Start + 1], ':'))
 			{
 				return -1;
 			}
@@ -311,9 +315,8 @@ namespace
 				return -1;
 			}
 			++Index;
-			const int32 NameStart = Index;
+			// The name may be empty (C:\Users\/...), as the server's [^...]* allows.
 			while (Index < Text.Len() && IsHomeNameChar(Text[Index])) ++Index;
-			if (Index == NameStart) return -1;
 			Out = TEXT("~");
 			return Index;
 		});
@@ -324,9 +327,8 @@ namespace
 			if (At(Windows, Start, "/Users/", false)) Index = Start + 7;
 			else if (At(Windows, Start, "/home/", false)) Index = Start + 6;
 			if (Index < 0) return -1;
-			const int32 NameStart = Index;
+			// The name may be empty (C:\Users\/...), as the server's [^...]* allows.
 			while (Index < Windows.Len() && IsHomeNameChar(Windows[Index])) ++Index;
-			if (Index == NameStart) return -1;
 			Out = TEXT("~");
 			return Index;
 		});
@@ -481,12 +483,46 @@ namespace
 		return true;
 	}
 
+	// Contract version 7, ported from the server's errorScrub.js rule 6. A
+	// run of 32 or more of [A-Za-z0-9+/=_-] becomes [token] unless it is a
+	// name or a path; scrubbing wins on doubt.
+
 	/**
-	 * A path word: one or more parts joined by '_' or '-', each part
-	 * lowercase, CamelCase, or an acronym of 1 to 6 capitals or digits, so
-	 * BP_Player_Controller_2026 is a word.
+	 * A word part: lowercase, CamelCase or an acronym (1 to 6 capitals or
+	 * digits), always under 32 characters; its digits are one run of at most
+	 * 4 at its end (^[^0-9]*[0-9]{0,4}$), and an acronym with both a capital
+	 * and a digit is at most 3 characters (slot2, 2026, UE5; not
+	 * abc123def456 or AB12).
 	 */
-	bool IsPathWord(const FString& T, int32 From, int32 To)
+	bool IsWordPart(const FString& T, int32 From, int32 To)
+	{
+		const int32 Length = To - From;
+		if (Length < 1 || Length >= 32) return false;
+		const bool bAcronym = IsShortCaps(T, From, To);
+		if (!bAcronym && !IsLowerWord(T, From, To) && !IsPascalWord(T, From, To)) return false;
+		int32 First = From;
+		while (First < To && !IsDigit(T[First])) ++First;
+		if (To - First > 4) return false;
+		for (int32 Index = First; Index < To; ++Index)
+		{
+			if (!IsDigit(T[Index])) return false;
+		}
+		if (bAcronym && Length > 3)
+		{
+			bool bCapital = false;
+			bool bDigit = false;
+			for (int32 Index = From; Index < To; ++Index)
+			{
+				bCapital = bCapital || IsUpper(T[Index]);
+				bDigit = bDigit || IsDigit(T[Index]);
+			}
+			if (bCapital && bDigit) return false;
+		}
+		return true;
+	}
+
+	/** Made of words: split on '_' or '-', every part is empty or a word part. */
+	bool IsWords(const FString& T, int32 From, int32 To)
 	{
 		int32 PartStart = From;
 		for (int32 Index = From; Index <= To; ++Index)
@@ -495,7 +531,7 @@ namespace
 			{
 				continue;
 			}
-			if (!IsLowerWord(T, PartStart, Index) && !IsPascalWord(T, PartStart, Index) && !IsShortCaps(T, PartStart, Index))
+			if (Index > PartStart && !IsWordPart(T, PartStart, Index))
 			{
 				return false;
 			}
@@ -505,12 +541,110 @@ namespace
 	}
 
 	/**
-	 * A run with a '/' whose every piece is empty or a path word under 32
-	 * characters: a file path, kept. Anything else with a '/' may be a
-	 * secret and is not.
+	 * A path piece's words: as IsWords, but no part may be empty (no doubled,
+	 * leading or trailing '_' or '-'), as in contract version 6.
+	 */
+	bool IsPathWords(const FString& T, int32 From, int32 To)
+	{
+		int32 PartStart = From;
+		for (int32 Index = From; Index <= To; ++Index)
+		{
+			if (Index < To && !Is(T[Index], '_') && !Is(T[Index], '-'))
+			{
+				continue;
+			}
+			if (!IsWordPart(T, PartStart, Index))
+			{
+				return false;
+			}
+			PartStart = Index + 1;
+		}
+		return true;
+	}
+
+	/** U+0300-036F, U+1AB0-1AFF, U+1DC0-1DFF, U+20D0-20FF, U+FE20-FE2F. */
+	bool IsCombiningMark(uint32 Point)
+	{
+		return (Point >= 0x0300 && Point <= 0x036F) || (Point >= 0x1AB0 && Point <= 0x1AFF) || (Point >= 0x1DC0 && Point <= 0x1DFF)
+			|| (Point >= 0x20D0 && Point <= 0x20FF) || (Point >= 0xFE20 && Point <= 0xFE2F);
+	}
+
+	/**
+	 * True when the code point at Index is a combining mark. TCHAR is one
+	 * UTF-16 or UTF-32 unit in the engine, where every listed mark is one
+	 * unit; a one byte TCHAR (the host check) holds UTF-8, decoded here.
+	 */
+	bool IsCombiningMarkAt(const FString& T, int32 Index)
+	{
+		if (Index >= T.Len()) return false;
+		if constexpr (sizeof(TCHAR) == 1)
+		{
+			const uint32 B0 = Code(T[Index]) & 0xFF;
+			if (B0 >= 0xC0 && B0 < 0xE0 && Index + 1 < T.Len())
+			{
+				return IsCombiningMark(((B0 & 0x1F) << 6) | (Code(T[Index + 1]) & 0x3F));
+			}
+			if (B0 >= 0xE0 && B0 < 0xF0 && Index + 2 < T.Len())
+			{
+				return IsCombiningMark(((B0 & 0x0F) << 12) | ((Code(T[Index + 1]) & 0x3F) << 6) | (Code(T[Index + 2]) & 0x3F));
+			}
+			return false;
+		}
+		else
+		{
+			return IsCombiningMark(Code(T[Index]));
+		}
+	}
+
+	/** '(' at Index, not followed by a combining mark (which fails closed). */
+	bool IsCallAt(const FString& T, int32 Index)
+	{
+		return Index < T.Len() && Is(T[Index], '(') && !IsCombiningMarkAt(T, Index + 1);
+	}
+
+	/**
+	 * A name: no digit and no '/', made of words, and reads as code: the text
+	 * after starts with '(' or " (", or the text before ends with '.' or is
+	 * "::". Quotes are not context.
+	 */
+	bool IsNameRun(const FString& T, int32 From, int32 To)
+	{
+		for (int32 Index = From; Index < To; ++Index)
+		{
+			if (IsDigit(T[Index]) || Is(T[Index], '/')) return false;
+		}
+		if (!IsWords(T, From, To)) return false;
+		const bool bCall = IsCallAt(T, To) || (To < T.Len() && Is(T[To], ' ') && IsCallAt(T, To + 1));
+		const bool bMember = (From >= 1 && Is(T[From - 1], '.')) || (From >= 2 && Is(T[From - 2], ':') && Is(T[From - 1], ':'));
+		return bCall || bMember;
+	}
+
+	/**
+	 * ^\.[A-Za-z0-9]{1,6}(?![A-Za-z0-9+/=_-]) at At: a dot, 1 to 6 letters or
+	 * digits, then the end or a character outside the run alphabet. Reads at
+	 * most 8 characters.
+	 */
+	bool IsExtensionAt(const FString& T, int32 At)
+	{
+		if (At >= T.Len() || !Is(T[At], '.')) return false;
+		int32 Count = 0;
+		while (At + 1 + Count < T.Len() && IsAlnum(T[At + 1 + Count]))
+		{
+			if (++Count > 6) return false;
+		}
+		if (Count == 0) return false;
+		const int32 Next = At + 1 + Count;
+		return Next >= T.Len() || !IsLongRunChar(T[Next]);
+	}
+
+	/**
+	 * A path: a '/', every '/' piece empty or under 32 characters and made
+	 * of words with no empty part, and either a leading '/' (absolute, res://, user://, C:/) or
+	 * an extension right after the run. Nothing else is evidence.
 	 */
 	bool IsPathRun(const FString& T, int32 From, int32 To)
 	{
+		if (!Is(T[From], '/') && !IsExtensionAt(T, To)) return false;
 		bool bSlash = false;
 		int32 PieceStart = From;
 		for (int32 Index = From; Index <= To; ++Index)
@@ -522,7 +656,7 @@ namespace
 			bSlash = bSlash || Index < To;
 			const int32 Length = Index - PieceStart;
 			if (Length >= 32) return false;
-			if (Length > 0 && !IsPathWord(T, PieceStart, Index))
+			if (Length > 0 && !IsPathWords(T, PieceStart, Index))
 			{
 				return false;
 			}
@@ -531,7 +665,7 @@ namespace
 		return bSlash;
 	}
 
-	/** 32 or more of [A-Za-z0-9+/=_-] with a digit in the run, unless it is a path. */
+	/** Each run of 32 or more run characters is kept as a name or a path, otherwise [token]. */
 	FString ScrubLongRuns(const FString& Text)
 	{
 		FString Out;
@@ -546,7 +680,7 @@ namespace
 			}
 			const int32 Start = Index;
 			while (Index < Text.Len() && IsLongRunChar(Text[Index])) ++Index;
-			if (Index - Start >= 32 && HasDigit(Text, Start, Index) && !IsPathRun(Text, Start, Index))
+			if (Index - Start >= 32 && !IsNameRun(Text, Start, Index) && !IsPathRun(Text, Start, Index))
 			{
 				Out += TEXT("[token]");
 				continue;
@@ -955,8 +1089,8 @@ bool FRavensightErrorPipeline::OnLine(ERavensightLogLevel Level, const FString& 
 	}
 
 	FRavensightCapturedError Error;
-	// The contract's engine log error is a warning; Fatal is critical.
-	Error.Severity = Level == ERavensightLogLevel::Fatal ? TEXT("critical") : TEXT("warning");
+	// A log line at Error is an error (contract version 7, Godot's mapping); Fatal is critical.
+	Error.Severity = Level == ERavensightLogLevel::Fatal ? TEXT("critical") : TEXT("error");
 	Error.Message = RavensightErrors::OneLine(Text);
 	Error.Source = RavensightErrors::SourceLog;
 	Error.ErrorType = Category;

@@ -2,6 +2,35 @@
 
 All notable changes to this plugin are documented here.
 
+## [0.6.1] - 2026-11-28
+
+Error capture contract version 7.
+
+### Fixed
+
+* Device scrubbing closes two gaps. A run of 32 or more key like
+  characters with no digit (a mixed-case or base64 secret, or words joined
+  by `_` or `-`) is now `[token]` unless it is a code name made of ordinary
+  words: followed by `(` or ` (`, or right after `.` or `::`. A run with
+  slashes is kept as a path only when it starts with `/` or is followed by
+  a real file extension (a dot and 1 to 6 letters or digits), and only when
+  every piece is made of ordinary words, so a secret shaped like a path is
+  now `[token]`. Every word is under 32 characters and holds at most one
+  number of up to 4 digits, at its end; a capital and digit acronym is at
+  most 3 characters (`UE5`). A bare name outside a call or member, a word of
+  32 or more characters and a relative folder with no extension are now
+  scrubbed too. A path piece may not have doubled, leading or trailing `_` or `-`.
+  A `(` followed by a combining mark is not a call, so the name before it
+  is scrubbed. A Windows home folder right after a digit (`1C:\Users\ann`)
+  is now `~` too, and the scrub rules run in the server's order, long runs
+  last. The shared scrub vectors are version 7 (70 cases).
+* A URL loses its `user:password@` up to the last `@` before the path
+  (`https://user:pa@ss@host` keeps only the host), and an empty home folder
+  name (`C:\Users\/...`) becomes `~` too, as on the server.
+* A `UE_LOG` line at `Error` and a failed `ensure` are now sent with
+  `rs_severity` `error`, matching the Godot SDK and the contract; 0.6.0 and
+  earlier sent `warning`. `Fatal` stays `critical`.
+
 ## [0.6.0] - 2026-11-21
 
 Implements the Ravensight identify contract (version 2). Needs a Ravensight

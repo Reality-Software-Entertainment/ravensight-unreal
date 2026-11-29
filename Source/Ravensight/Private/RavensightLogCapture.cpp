@@ -263,7 +263,7 @@ void FRavensightLogCapture::Serialize(const TCHAR* V, ELogVerbosity::Type Verbos
 				// No ensure hook on this engine: the log line is the report.
 				FRavensightRawCapture Record;
 				Record.bLine = false;
-				Record.Error.Severity = TEXT("warning");
+				Record.Error.Severity = TEXT("error");
 				Record.Error.Message = FString(V).Left(MaxCopyChars);
 				Record.Error.Source = RavensightErrors::SourceLog;
 				Record.Error.ErrorType = TEXT("Ensure");
@@ -308,7 +308,7 @@ void FRavensightLogCapture::HandleEnsure(const FString& Expression, const TCHAR*
 
 	FRavensightRawCapture Record;
 	Record.bLine = false;
-	Record.Error.Severity = TEXT("warning");
+	Record.Error.Severity = TEXT("error");
 	Record.Error.Message = (Message && *Message) ? Head + TEXT(": ") + FString(Message) : Head;
 	Record.Error.Message.LeftInline(MaxCopyChars);
 	Record.Error.Stack = Stack.Left(MaxCopyChars);

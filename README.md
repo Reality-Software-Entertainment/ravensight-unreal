@@ -321,9 +321,9 @@ What is captured:
 
 | Source | `rs_source` | `rs_severity` | `rs_error_type` |
 | --- | --- | --- | --- |
-| A `UE_LOG` (or any `GLog` line) at `Error` | `log` | `warning` | the log category, such as `LogTemp` |
+| A `UE_LOG` (or any `GLog` line) at `Error` | `log` | `error` (`warning` before 0.6.1) | the log category, such as `LogTemp` |
 | A line at `Fatal` sent to `GLog` | `log` | `critical` | the log category |
-| An `ensure` that fails | `log` | `warning` | `Ensure`, with the stack in `rs_stack` |
+| An `ensure` that fails | `log` | `error` (`warning` before 0.6.1) | `Ensure`, with the stack in `rs_stack` |
 | A Blueprint script exception (Accessed None, an infinite loop, a runtime error) | `uncaught` | `error` | `Blueprint.AccessViolation` and so on, with the script stack |
 
 A `Warning`, `Display` or `Log` line is never captured. With the game's
@@ -362,8 +362,12 @@ What is sent, and what never is:
   event's data. Never `rs_fp`: the server writes the fingerprint.
 * Every captured text is scrubbed on the device before it is queued, with
   the platform's rules: emails become `[email]`; bearer tokens, JWT shaped
-  strings, `gt_` keys and long runs of key like characters with a digit
-  become `[token]` (file paths are kept); IPv4 and IPv6 addresses become
+  strings, `gt_` keys and long runs of key like characters become `[token]`, with
+  or without a digit, unless the run is a code name made of ordinary words
+  with no digit (followed by `(` or right after `.` or `::`), or a file path
+  made of ordinary words that starts with `/` or ends in a real file
+  extension (a dot and 1 to 6 letters or digits). Every word is under 32
+  characters and holds at most one number of up to 4 digits, at its end; IPv4 and IPv6 addresses become
   `[ip]`; `/Users/<name>`, `/home/<name>`, `C:\Users\<name>` and
   `C:\Documents and Settings\<name>` become `~`, the whole name, spaces
   included;

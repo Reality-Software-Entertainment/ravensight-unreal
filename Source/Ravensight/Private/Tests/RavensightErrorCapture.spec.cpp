@@ -9,6 +9,7 @@
 
 #include "Misc/AutomationTest.h"
 #include "RavensightErrorCapture.h"
+#include "RavensightScrubVectorsMeta.inl"
 
 #if WITH_DEV_AUTOMATION_TESTS
 
@@ -23,6 +24,17 @@ namespace RavensightErrorSpecHelpers
 	{
 		const FRavensightProp* Prop = Event.Find(Key);
 		return Prop ? Prop->Text : FString(TEXT("<absent>"));
+	}
+
+	/** Len characters of C and spaces ("x x x"), so no 32 character run forms (contract version 7). */
+	FString Spaced(int32 Len, TCHAR C)
+	{
+		FString Out;
+		for (int32 Index = 0; Index < Len; ++Index)
+		{
+			Out.AppendChar(Index % 2 == 0 ? C : TCHAR(' '));
+		}
+		return Out;
 	}
 
 	FRavensightCapturedError Make(const FString& Message, const FString& Type = TEXT("LogTemp"))
@@ -73,7 +85,7 @@ void FRavensightErrorCaptureSpec::Define()
 
 		It("produces the platform's shared fixture exactly (Fixtures/scrub-vectors.json)", [this]()
 		{
-			struct FVector { const char* Name; const char* In; const char* Out; };
+			struct FVector { const TCHAR* Name; const TCHAR* In; const TCHAR* Out; };
 			static const FVector Vectors[] = {
 #include "RavensightScrubVectors.inl"
 			};
@@ -85,9 +97,16 @@ void FRavensightErrorCaptureSpec::Define()
 				{
 					AddError(FString(Vector.Name) + TEXT(": got '") + Got + TEXT("', expected '") + FString(Vector.Out) + TEXT("'"));
 				}
+				const FString Twice = RavensightErrors::Scrub(Got);
+				if (!Same(Twice, Got))
+				{
+					AddError(FString(Vector.Name) + TEXT(": not idempotent, a second scrub gave '") + Twice + TEXT("'"));
+				}
 				++Count;
 			}
 			TestTrue("fixture has cases", Count > 0);
+			TestEqual("fixture version", RavensightScrubVectorsVersion, 7);
+			TestTrue("fixture has at least 70 cases", RavensightScrubVectorsCount >= 70 && Count == RavensightScrubVectorsCount);
 		});
 
 		It("keeps file paths with digits but not secrets with slashes", [this]()
@@ -95,13 +114,18 @@ void FRavensightErrorCaptureSpec::Define()
 			TestTrue("engine path", Same(RavensightErrors::Scrub(TEXT("Engine/Source/Runtime/Core/Private/Misc/AssertionMacros2.cpp:42")),
 				TEXT("Engine/Source/Runtime/Core/Private/Misc/AssertionMacros2.cpp:42")));
 			TestTrue("secret", Same(RavensightErrors::Scrub(TEXT("k wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY1 x")), TEXT("k [token] x")));
+			TestTrue("a word of 32 or more is a token even in a call", Same(RavensightErrors::Scrub(TEXT("at OnPointerClickHandlerImplementationForTheMenu()")), TEXT("at [token]()")));
+			TestTrue("a bare name outside a call or member is a token (contract 7)", Same(RavensightErrors::Scrub(TEXT("OnPointerClickHandlerImplementationForTheMenu failed")), TEXT("[token] failed")));
+			TestTrue("a slashed run with no leading slash or extension is a token", Same(RavensightErrors::Scrub(TEXT("cfg ab12cd/ef34gh/ij56kl/mn78op/qr90st/uv12wx")), TEXT("cfg [token]")));
 		});
 
 		It("leaves ordinary text, frames and identifiers without a digit alone", [this]()
 		{
 			const char* const Kept[] = {
-				"on_pointer_click_handler_for_the_menu_screen failed",
-				"OnPointerClickHandlerImplementationForTheMenu failed",
+				"at on_pointer_click_handler_for_the_menu_screen (menu.gd:4)",
+				"at Menu.OnPointerClick_HandlerImplementation_ForTheMenu failed",
+				"at Menu.OnPointerClickHandlerForTheMenu_Screen()",
+				"at Menu::on_pointer_click_handler_for_the_menu_screen",
 				"cpp Foo::Bar at 12:30:45",
 				"at onKick (index.js:12:34)",
 				"Kick Off button: TypeError: x is undefined",
@@ -193,7 +217,7 @@ void FRavensightErrorCaptureSpec::Define()
 			TestTrue("oldest kept is 5", Same(Joined.Left(19), TEXT("+50 warning line 5\n")));
 
 			FRavensightTrailRing Long;
-			Long.Add(1.0, ERavensightLogLevel::Error, FString(TEXT("mail bob@example.com\nnext")) + FString::ChrN(300, TCHAR('a')));
+			Long.Add(1.0, ERavensightLogLevel::Error, FString(TEXT("mail bob@example.com\nnext")) + Spaced(300, TCHAR('a')));
 			const FString Line = Long.Join();
 			TestEqual("cut", Line.Len(), RavensightErrors::TrailLineChars);
 			TestTrue("scrubbed and flat", Same(Line.Left(27), TEXT("+1 error mail [email] nexta")));
@@ -204,7 +228,7 @@ void FRavensightErrorCaptureSpec::Define()
 			FRavensightTrailRing Ring;
 			for (int32 Index = 0; Index < 20; ++Index)
 			{
-				Ring.Add(0.0, ERavensightLogLevel::Warning, FString::ChrN(200, TCHAR('w')));
+				Ring.Add(0.0, ERavensightLogLevel::Warning, Spaced(200, TCHAR('w')));
 			}
 			const FString Joined = Ring.Join();
 			TestTrue("fits", Joined.Len() <= RavensightErrors::TrailChars);
@@ -288,7 +312,7 @@ void FRavensightErrorCaptureSpec::Define()
 			TestTrue("error", Pipeline.OnLine(ERavensightLogLevel::Error, TEXT("LogGame"), TEXT("Door 12 failed for bob@example.com"), 1.0, Out));
 			TestTrue("name", Same(Out.Name, TEXT("error")));
 			TestTrue("kind", Same(Text(Out, TEXT("rs_kind")), TEXT("error")));
-			TestTrue("engine log error is a warning", Same(Text(Out, TEXT("rs_severity")), TEXT("warning")));
+			TestTrue("engine log error is an error (contract 7, Godot's mapping)", Same(Text(Out, TEXT("rs_severity")), TEXT("error")));
 			TestTrue("source", Same(Text(Out, TEXT("rs_source")), TEXT("log")));
 			TestTrue("type", Same(Text(Out, TEXT("rs_error_type")), TEXT("LogGame")));
 			TestTrue("scrubbed", Same(Text(Out, TEXT("rs_message")), TEXT("Door 12 failed for [email]")));
@@ -307,8 +331,8 @@ void FRavensightErrorCaptureSpec::Define()
 
 		It("cuts message, stack and type to the contract's lengths", [this]()
 		{
-			FRavensightCapturedError Error = Make(FString::ChrN(500, TCHAR('m')), FString::ChrN(300, TCHAR('t')));
-			Error.Stack = FString::ChrN(5000, TCHAR('s'));
+			FRavensightCapturedError Error = Make(Spaced(500, TCHAR('m')), Spaced(300, TCHAR('t')));
+			Error.Stack = Spaced(5000, TCHAR('s'));
 			const FRavensightTypedEvent Event = RavensightErrors::BuildEvent(Error, FString());
 			TestEqual("message", Text(Event, TEXT("rs_message")).Len(), RavensightErrors::MessageChars);
 			TestEqual("stack", Text(Event, TEXT("rs_stack")).Len(), RavensightErrors::StackChars);
