@@ -85,6 +85,12 @@ unchanged, with any C++17 compiler (`CXX` overrides `c++`) and
 Where Unreal's semantics matter the stand-ins copy them: `FString` equality and
 `EndsWith` ignore case.
 
+It also runs `RavensightUploadHost.spec.cpp` against the header-only upload
+host check (`Private/RavensightUploadHost.h`) and every case of the platform's
+shared `upload-host-vectors.json`, generated into
+`RavensightUploadHostVectors.inl` by `Tools/upload-host-vectors/generate.py`
+(run it after copying a new fixture; `run.sh` fails when the file is stale).
+
 This proves the logic, not the build. The subsystem, UnrealHeaderTool,
 UnrealBuildTool and the engine's real headers are not involved.
 
@@ -107,6 +113,17 @@ engine API moved between 5.x releases.
 | `Ravensight.Build.cs` | The `HTTP` module is spelled in caps. `Http` also resolves on some versions but caps is the safe form. |
 
 ## What was verified in Unreal
+
+The upload host check (Unreleased), on 2026-11-29, the same way (Unreal
+Engine 5.8, a scratch host project with the plugin under `Plugins/`, warnings
+and shadowed variables as errors): the editor target built; `Automation
+RunTests Ravensight` ran 245 tests, 245 passed (19 with expected warnings),
+including every upload host case and three Player Report cases on the fake
+transport (refused addresses send nothing, a 3xx and a followed redirect are
+`upload_failed`). That run includes the error capture case corrected in a
+separate commit to expect severity `error` for a log line at Error, as
+0.6.1 sends and as the Godot SDK sends for an engine error line. `bash Tools/host-check/run.sh` ran 182 cases, 0 failed. Real
+redirects through each platform's HTTP backend were not exercised.
 
 Automatic error capture (Unreleased), on 2026-11-06, the same way (Unreal
 Engine 5.8, a scratch host project with the plugin under `Plugins/`, warnings

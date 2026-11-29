@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Compiles FRavensightQueue, RavensightProtocol, RavensightTypedEvents,
-# RavensightErrorCapture, RavensightIdentify, RavensightCampaignLink and their
-# automation specs with a plain C++17 compiler against the stand-in headers in
-# include/, then runs the specs. This is a host check of the engine-free logic
+# RavensightErrorCapture, RavensightIdentify, RavensightCampaignLink, the
+# header-only upload host check and their automation specs with a plain C++17
+# compiler against the stand-in headers in include/, then runs the specs. This is a host check of the engine-free logic
 # only. It is not an Unreal build: the subsystem, UnrealHeaderTool and
 # UnrealBuildTool are not involved. See Tools/README.md.
 set -euo pipefail
@@ -16,6 +16,7 @@ CXX="${CXX:-c++}"
 mkdir -p "$OUT"
 python3 "$HERE/../scrub-vectors/generate.py" --check
 python3 "$HERE/../identify-vectors/generate.py" --check
+python3 "$HERE/../upload-host-vectors/generate.py" --check
 "$CXX" -std=c++17 -Wall -Wextra -Wshadow -Werror \
   -I"$HERE/include" -I"$SRC/Public" \
   "$SRC/Private/RavensightQueue.cpp" \
@@ -34,6 +35,7 @@ python3 "$HERE/../identify-vectors/generate.py" --check
   "$SRC/Private/Tests/RavensightErrorCapture.spec.cpp" \
   "$SRC/Private/Tests/RavensightIdentify.spec.cpp" \
   "$SRC/Private/Tests/RavensightCampaignLink.spec.cpp" \
+  "$SRC/Private/Tests/RavensightUploadHost.spec.cpp" \
   "$HERE/main.cpp" \
   -o "$OUT/host-check"
 

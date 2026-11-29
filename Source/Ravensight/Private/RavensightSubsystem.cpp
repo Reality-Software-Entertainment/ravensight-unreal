@@ -2873,6 +2873,8 @@ FString URavensightSubsystem::GetConfigJson(const FString& Key, const FString& F
 }
 
 #include "RavensightReportHash.h"
+#include "RavensightUploadHost.h"
+#include "Misc/EngineVersionComparison.h"
 
 
 FString URavensightSubsystem::PrepareReport(const FString& ClientId, const FString& Message, const FString& Category, const TArray<uint8>& Screenshot)
@@ -2950,7 +2952,9 @@ void URavensightSubsystem::SendReportStep(const FString& Handle, const TSharedPt
         if (Step == TEXT("upload"))
         {
             FString Url; const TSharedPtr<FJsonObject>* Fields = nullptr;
-            if (!Body->TryGetStringField(TEXT("url"), Url) || !Url.StartsWith(TEXT("https://")) || Url.Len() < 9 || Url.Contains(TEXT("@")) || Url.Contains(TEXT("\\")) || Url.Contains(TEXT("\r")) || Url.Contains(TEXT("\n")) || Url.Contains(TEXT(" ")) || Url.Contains(TEXT("\t")) || Url[8] == TCHAR('/') || !Body->TryGetObjectField(TEXT("fields"), Fields) || (*Fields)->Values.Num() > 32) { Fail(TEXT("invalid_upload")); return; }
+            // Upload host check, version 1 (RavensightUploadHost.h), before any request exists:
+            // a refused address sends nothing and fails with invalid_upload.
+            if (!Body->TryGetStringField(TEXT("url"), Url) || !RavensightUploadHost::IsAllowed(*Url, static_cast<std::size_t>(Url.Len())) || !Body->TryGetObjectField(TEXT("fields"), Fields) || (*Fields)->Values.Num() > 32) { Fail(TEXT("invalid_upload")); return; }
             const FString Boundary = TEXT("rs-") + FGuid::NewGuid().ToString(EGuidFormats::Digits);
             TArray<uint8> Bytes;
             auto Append = [&](const FString& Text) { const FTCHARToUTF8 Utf8(*Text); Bytes.Append(reinterpret_cast<const uint8*>(Utf8.Get()), Utf8.Length()); };
@@ -2966,9 +2970,25 @@ void URavensightSubsystem::SendReportStep(const FString& Handle, const TSharedPt
             // Fresh request, deliberately bypasses MakeRequest: no API/playtest/session credentials.
             const auto Upload = RavensightTransport::CreateRequest(); Upload->SetURL(Url); Upload->SetVerb(TEXT("POST")); Upload->SetTimeout(30.0f);
             Upload->SetHeader(TEXT("Content-Type"), TEXT("multipart/form-data; boundary=") + Boundary); Upload->SetContent(Bytes);
-            Upload->OnProcessRequestComplete().BindWeakLambda(this, [this, Handle, Report](FHttpRequestPtr, FHttpResponsePtr Uploaded, bool bOk)
+            // Redirects: an upload must never follow one, and any answer outside 2xx (a 3xx included)
+            // is upload_failed. The engine's HTTP module has no per-request switch for that: its
+            // libcurl backend sets CURLOPT_FOLLOWLOCATION on every request, and the WinHttp and
+            // Apple backends follow by the platform's default. So the address is checked above
+            // before anything is sent, and a finished upload whose effective address differs from
+            // the one sent (the module followed a redirect) counts as upload_failed and is never
+            // finalized. That cannot unsend a body a 307 or 308 carried on; the check above, on an
+            // address that came from our own API, is what keeps the first hop ours.
+            Upload->OnProcessRequestComplete().BindWeakLambda(this, [this, Handle, Report, Url](FHttpRequestPtr, FHttpResponsePtr Uploaded, bool bOk)
             {
-                if (!CanSendReport(Report) || !bOk || !Uploaded.IsValid() || Uploaded->GetResponseCode() < 200 || Uploaded->GetResponseCode() >= 300) { Report->bBusy = false; OnReportResult.Broadcast(Handle, TEXT(""), TEXT(""), TEXT("upload_failed")); return; }
+                bool bRedirected = false;
+#if !UE_VERSION_OLDER_THAN(5, 4, 0)
+                if (Uploaded.IsValid())
+                {
+                    const FString& Effective = Uploaded->GetEffectiveURL();
+                    bRedirected = RavensightUploadHost::WasRedirected(*Url, static_cast<std::size_t>(Url.Len()), *Effective, static_cast<std::size_t>(Effective.Len()));
+                }
+#endif
+                if (!CanSendReport(Report) || !bOk || !Uploaded.IsValid() || bRedirected || Uploaded->GetResponseCode() < 200 || Uploaded->GetResponseCode() >= 300) { Report->bBusy = false; OnReportResult.Broadcast(Handle, TEXT(""), TEXT(""), TEXT("upload_failed")); return; }
                 Report->bUploaded = true; SendReportStep(Handle, Report, TEXT("finalize"));
             });
             if (!RavensightTransport::Send(Upload)) Fail(TEXT("upload_not_started"));
