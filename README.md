@@ -311,6 +311,38 @@ amount becomes a flagged event, visible on the Implementation health card,
 and the helper never throws. In Blueprint the same calls are under
 **Ravensight > Typed Events**.
 
+#### Sampled positions
+
+For Level heatmaps, the plugin can sample where the player is. It is off by
+default: the studio turns it on in the game's settings and picks how often
+(every 2, 5, 10, 30 or 60 seconds), and the plugin reads that from the
+server. Hand it a getter once; it runs on the game thread at that interval.
+
+```cpp
+Ravensight->SamplePositions([this]() -> TOptional<FRavensightPosition>
+{
+    const APawn* Pawn = UGameplayStatics::GetPlayerPawn(this, 0);
+    if (!Pawn) return {}; // a menu or a cutscene: no sample
+    const FVector At = Pawn->GetActorLocation();
+    return FRavensightPosition(At.X, At.Y, GetWorld()->GetMapName());
+});
+
+// Later, if the game wants to stop:
+Ravensight->StopSamplingPositions();
+```
+
+In Blueprint, call **Sample Positions** with an event or function that fills
+X, Y and Level and returns true, or returns false when there is nothing to
+sample.
+
+Each sample is one `rs_position` event with `rs_kind` `position`, `rs_x`,
+`rs_y` and `level`, and one event on the event meter, like any other event.
+At every 5 seconds an hour of play is 720 events. The plugin sends at most
+3,600 samples a session, and none without consent, without a key, while
+tracking is off, or while the app is in the background. A position with X
+or Y not a finite number, or no level name, is not sent and logs one
+warning, as does a Blueprint getter whose object is gone.
+
 #### Automatic error capture
 
 Errors in a live game are captured on their own, with no code. Each one is
@@ -368,10 +400,11 @@ What is sent, and what never is:
   made of ordinary words that starts with `/` or ends in a real file
   extension (a dot and 1 to 6 letters or digits). Every word is under 32
   characters and holds at most one number of up to 4 digits, at its end; IPv4 and IPv6 addresses become
-  `[ip]`; `/Users/<name>`, `/home/<name>`, `C:\Users\<name>` and
+  `[ip]`, IPv6 short forms included (`::1`, `fe80::1`, `::ffff:1.2.3.4`); `/Users/<name>`, `/home/<name>`, `C:\Users\<name>` and
   `C:\Documents and Settings\<name>` become `~`, the whole name, spaces
   included;
-  a URL loses its credentials, query and fragment. Your own `TrackError`
+  a URL loses its credentials, query and fragment, even when it is joined
+  to the word before it (scrub contract version 8). Your own `TrackError`
   calls are sent as you wrote them and scrubbed by the server.
 * Never the plugin's own lines (`LogRavensight`), and never a line about its
   own requests to the API host.
@@ -422,6 +455,9 @@ callable.
 | `TrackProgression(Status, P1, P2, P3, bHasScore, Score, Extra, EventName)` | Typed progression, `start`, `complete` or `fail`. Default name `progression_<status>`. |
 | `TrackError(Severity, Message, Stack, Extra, EventName)` | Typed error. Message cut to 200 characters, stack to 2000. Default name `error`. |
 | `IsErrorCaptureActive()` | True while automatic error capture is installed. See [Automatic error capture](#automatic-error-capture). |
+| `SamplePositions(GetPosition)` | C++: samples where the player is at the interval the game's settings give, off until the studio turns it on. Blueprint: **Sample Positions** (`SamplePositionsWithDelegate`). See [Sampled positions](#sampled-positions). |
+| `StopSamplingPositions()` | Stops sampling positions. |
+| `IsSamplingPositions()` / `GetPositionSampleInterval()` | True while sampling runs; the server's interval in seconds, 0 when off. |
 | `Flush()` | Sends queued events now, ignoring the retry window. After a refused key, the one way to make another attempt. |
 | `SubmitFeedback(Message, FeedbackCategory, Rating)` | Posts player feedback. Category is empty or one of `bug`, `suggestion`, `complaint`, `praise`, `playtest`, `other`; Rating is 1 to 5, or 0 to omit. A bad category or rating fails locally with `invalid_category` or `invalid_rating` and sends nothing. While tracking is off it fails with `disabled`. Needs an open session (`no_session` otherwise). |
 | `GetFeedbackCategories()` | The six categories above. |
@@ -1125,6 +1161,14 @@ current session, and later operations do not silently open a new one. Reset iden
 opt-out, shutdown and synthetic playtest sessions prevent submission. Weak callbacks
 reject stale responses. Storage uploads use fresh HTTPS multipart requests without
 API, session or playtest credentials. No automatic retries or polling occur.
+
+Screenshot uploads only go to Ravensight's own file host (or today's storage host until
+the switch), and any other address is refused before anything is sent, with
+`invalid_upload`. Uploads never follow a redirect on purpose: any answer outside 2xx is
+`upload_failed`. The engine's HTTP module follows redirects on its own on every platform
+and has no per-request switch to stop it, so an upload the module reports as having ended
+at another address is also `upload_failed` and is never finalized (Unreal Engine 5.4 or
+newer; on older engines only the check before sending applies).
 
 Screenshot reports reserve 20,001 weighted events; text-only reports use 1 event.
 Processing and refunds are server-authoritative. A transport error is not proof that

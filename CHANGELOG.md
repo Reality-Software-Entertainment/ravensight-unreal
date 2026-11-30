@@ -2,6 +2,74 @@
 
 All notable changes to this plugin are documented here.
 
+## [0.7.0] - 2026-11-29
+
+Sampled positions for Level heatmaps.
+
+### Added
+
+* `SamplePositions(TFunction<TOptional<FRavensightPosition>()>)`, its
+  Blueprint form **Sample Positions** (`SamplePositionsWithDelegate`),
+  `StopSamplingPositions()`, `IsSamplingPositions()` and
+  `GetPositionSampleInterval()`. The getter runs on the game thread from
+  the core ticker and returns X and Y in the game's units and the level
+  name, or nothing when there is nothing to sample.
+* The plugin reads `positionSampling.intervalSeconds` from the settings and
+  session answers. Only 2, 5, 10, 30 and 60 turn sampling on; absent, 0, 1
+  or anything else is off, so nothing is sent until the studio turns it on.
+  A new interval restarts the timer and 0 stops it.
+* Each sample is one `rs_position` event with `rs_kind` `position`, `rs_x`,
+  `rs_y` and `level`, queued like any other event, so consent and batching
+  apply. At most 3,600 samples a session, counted again when a new session
+  opens; none without a key, without consent, while tracking is off or
+  while the app is in the background. A position that is not usable, or a
+  Blueprint getter whose object is gone, sends nothing and warns once.
+* `RavensightTyped::BuildPosition`: `position` is a known `rs_kind`.
+  The engine-free `RavensightPositions.h` holds the rules and the sampler,
+  checked by the host check and a new `Ravensight.Positions` spec.
+
+Error capture scrub contract version 8.
+
+### Fixed
+
+* A URL loses its query and fragment wherever it sits: after the other
+  rules, a last pass takes the scheme as the whole word before `://`, so
+  `1.https://`, `9https://`, `x_https://`, a scheme joined to a letter
+  outside ASCII and a placeholder before `://` count too. A URL nested in
+  another URL's path loses its `user:password@`.
+* IPv6 short forms that end in an IPv4 address (`::ffff:1.2.3.4`,
+  `::1.2.3.4`) and runs of colons before an address (`::::1`) become one
+  `[ip]`, and a full eight-group address is `[ip]` with or without a
+  digit. The IPv6 rules now follow the server's matching.
+* An email address glued to the end of one already scrubbed
+  (`a@b.com+c@d.com`) becomes `[email]` too, as on the server. The email
+  rule itself now matches version 7's exactly: an address never starts
+  right after another one.
+* Whitespace is the server's: a no-break space or an ideographic space ends
+  a URL query, and `Bearer` followed by a no-break space is still a token.
+* Every scrub rule is linear: a long line of `a.`, `a-`, `eyJ-` or similar
+  text no longer takes seconds (the URL and JWT rules rescanned a run from
+  every start).
+* `Source/Ravensight/Private/Tests/Fixtures/scrub-vectors.json` is version
+  8 (132 cases), and the spec runs its 51 timing cases: 100,000 characters
+  each, scrubbed inside the 3 second limit. The generator writes them to
+  `RavensightScrubTiming.inl` and now writes characters outside the BMP.
+
+### Changed
+
+* Screenshot uploads only go to Ravensight's own file host (or today's
+  storage host until the switch), and are refused before sending
+  otherwise, with the existing `invalid_upload` error. The check is the
+  shared upload host check, version 1: an exact `https://` address with a
+  plain host name, no user name, port, fragment, backslash, space or
+  letter outside ASCII. It runs every shared case in the editor and in the
+  engine-free host check.
+* Uploads never follow a redirect on purpose: any answer outside 2xx is
+  `upload_failed`. The engine's HTTP module follows redirects by itself on
+  every platform with no per-request switch, so an upload that the module
+  reports ended at another address is also `upload_failed` and is never
+  finalized (Unreal Engine 5.4 or newer).
+
 ## [0.6.1] - 2026-11-28
 
 Error capture contract version 7.

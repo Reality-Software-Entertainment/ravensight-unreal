@@ -1,9 +1,9 @@
 // Copyright 2026 Reality Software Entertainment. MIT licensed.
 //
 // The typed event contract, engine free: which properties a purchase, a
-// resource flow, a progression step, an error and a health sample carry, and
-// the per session health sampler (a bounded reservoir, percentiles and the
-// one send rule).
+// resource flow, a progression step, an error, a health sample and a sampled
+// position carry, and the per session health sampler (a bounded reservoir,
+// percentiles and the one send rule).
 //
 // Nothing here touches UObject, JSON or HTTP, so RavensightTypedEvents.spec.cpp
 // can check the exact property set of every helper with plain values. The
@@ -93,6 +93,13 @@ namespace RavensightTyped
 	RAVENSIGHT_API FRavensightTypedEvent BuildError(
 		const FString& Severity, const FString& Message, const FString& Stack,
 		const TArray<FRavensightProp>& Extra, const FString& EventName);
+
+	/**
+	 * One sampled position, named "rs_position": rs_kind "position", rs_x,
+	 * rs_y and level, nothing else. A position is never a level start,
+	 * completion or death. See RavensightPositions.h.
+	 */
+	RAVENSIGHT_API FRavensightTypedEvent BuildPosition(double X, double Y, const FString& Level);
 
 	/** Health, named "health". Memory and boot time are only sent when present. */
 	RAVENSIGHT_API FRavensightTypedEvent BuildHealth(

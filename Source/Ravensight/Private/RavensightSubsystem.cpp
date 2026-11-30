@@ -199,6 +199,10 @@ void URavensightSubsystem::Deinitialize()
 	StopTimers();
 	StopHealthSampling();
 	StopErrorCapture(true);
+	PositionSampler.Dispose();
+	PositionGetter.Reset();
+	PositionDelegate.Unbind();
+	SyncPositionTicker();
 	UnbindApplicationDelegates();
 	EndBackgroundTask();
 
@@ -958,6 +962,164 @@ bool URavensightSubsystem::OnErrorTick(float /*DeltaTime*/)
 	return true;
 }
 
+// --- Sampled positions ------------------------------------------------------
+
+bool URavensightSubsystem::SamplePositions(TFunction<TOptional<FRavensightPosition>()> GetPosition)
+{
+	if (!GetPosition || bShuttingDown || PositionSampler.IsDisposed())
+	{
+		return false;
+	}
+	PositionGetter = MoveTemp(GetPosition);
+	PositionDelegate.Unbind();
+	PositionSampler.SetHasGetter(true, FPlatformTime::Seconds());
+	SyncPositionTicker();
+	return true;
+}
+
+bool URavensightSubsystem::SamplePositionsWithDelegate(FRavensightPositionDelegate GetPosition)
+{
+	if (!GetPosition.IsBound() || bShuttingDown || PositionSampler.IsDisposed())
+	{
+		return false;
+	}
+	PositionGetter.Reset();
+	PositionDelegate = GetPosition;
+	PositionSampler.SetHasGetter(true, FPlatformTime::Seconds());
+	SyncPositionTicker();
+	return true;
+}
+
+void URavensightSubsystem::StopSamplingPositions()
+{
+	PositionGetter.Reset();
+	PositionDelegate.Unbind();
+	PositionSampler.SetHasGetter(false, FPlatformTime::Seconds());
+	SyncPositionTicker();
+}
+
+bool URavensightSubsystem::IsSamplingPositions() const
+{
+	return PositionSampler.IsRunning();
+}
+
+int32 URavensightSubsystem::GetPositionSampleInterval() const
+{
+	return PositionSampler.GetInterval();
+}
+
+void URavensightSubsystem::ApplyPositionSamplingAnswer(const TSharedPtr<FJsonObject>& Answer)
+{
+	// Every answer says it again: absent, a string, 1 or any other value is off.
+	bool bPresent = false;
+	double Seconds = 0.0;
+	const TSharedPtr<FJsonObject>* Sampling = nullptr;
+	if (Answer.IsValid() && Answer->TryGetObjectField(TEXT("positionSampling"), Sampling) && Sampling && Sampling->IsValid())
+	{
+		const TSharedPtr<FJsonValue> Value = (*Sampling)->TryGetField(TEXT("intervalSeconds"));
+		if (Value.IsValid() && Value->Type == EJson::Number)
+		{
+			bPresent = true;
+			Seconds = Value->AsNumber();
+		}
+	}
+	PositionSampler.SetInterval(RavensightPositions::IntervalFromAnswer(bPresent, Seconds), FPlatformTime::Seconds());
+	SyncPositionTicker();
+}
+
+void URavensightSubsystem::SyncPositionTicker()
+{
+	const bool bWant = PositionSampler.IsRunning() && !bShuttingDown;
+	if (bWant && !PositionTickerHandle.IsValid())
+	{
+		// A few times a second; the sampler decides when an interval has passed.
+		PositionTickerHandle = FTSTicker::GetCoreTicker().AddTicker(
+			FTickerDelegate::CreateUObject(this, &URavensightSubsystem::OnPositionTick), 0.25f);
+	}
+	else if (!bWant && PositionTickerHandle.IsValid())
+	{
+		FTSTicker::GetCoreTicker().RemoveTicker(PositionTickerHandle);
+		PositionTickerHandle.Reset();
+	}
+}
+
+bool URavensightSubsystem::OnPositionTick(float /*DeltaTime*/)
+{
+	if (bShuttingDown || !PositionSampler.IsRunning())
+	{
+		PositionTickerHandle.Reset();
+		return false;
+	}
+	TickPositionSampling(FPlatformTime::Seconds());
+	return true;
+}
+
+bool URavensightSubsystem::TickPositionSampling(double InNowSeconds)
+{
+	if (!PositionSampler.ConsumeDue(InNowSeconds))
+	{
+		return false;
+	}
+	return SamplePositionNow();
+}
+
+bool URavensightSubsystem::SamplePositionNow()
+{
+	if (!bInitialized || bNoKey || bStoppedForRun || bShuttingDown || bKeyRefused || bAppInBackground
+		|| !Queue.IsActive() || !CurrentGate().bAllowEnqueue)
+	{
+		return false;
+	}
+	if (!PositionSampler.HasRoom(SessionEpoch))
+	{
+		return false;
+	}
+
+	TOptional<FRavensightPosition> Position;
+	if (PositionGetter)
+	{
+		Position = PositionGetter();
+	}
+	else
+	{
+		double X = 0.0;
+		double Y = 0.0;
+		FString Level;
+		if (!PositionDelegate.IsBound())
+		{
+			if (PositionSampler.ClaimGetterWarning())
+			{
+				UE_LOG(LogRavensight, Warning,
+					TEXT("SamplePositions: the position delegate is no longer bound; no sample sent (further misses are not logged)."));
+			}
+			return false;
+		}
+		if (PositionDelegate.Execute(X, Y, Level))
+		{
+			Position = FRavensightPosition(X, Y, Level);
+		}
+	}
+
+	if (!Position.IsSet())
+	{
+		return false;
+	}
+	if (!RavensightPositions::IsUsable(Position.GetValue()))
+	{
+		if (PositionSampler.ClaimShapeWarning())
+		{
+			UE_LOG(LogRavensight, Warning,
+				TEXT("SamplePositions: the getter must give finite X and Y and a level name, or nothing; no sample sent (further bad positions are not logged)."));
+		}
+		return false;
+	}
+
+	const FRavensightPosition& Sample = Position.GetValue();
+	SendTyped(RavensightTyped::BuildPosition(Sample.X, Sample.Y, Sample.Level));
+	PositionSampler.CountSample(SessionEpoch);
+	return true;
+}
+
 // --- Health sampling --------------------------------------------------------
 
 void URavensightSubsystem::StartHealthSampling()
@@ -1498,6 +1660,7 @@ void URavensightSubsystem::HandleSettingsResponse(FHttpRequestPtr Request, FHttp
 			return;
 		}
 		ApplyErrorCaptureAnswer(Parsed);
+		ApplyPositionSamplingAnswer(Parsed);
 		break;
 	}
 
@@ -1703,6 +1866,7 @@ void URavensightSubsystem::HandleSessionResponse(FHttpRequestPtr Request, FHttpR
 			}
 			SetStatusReason(FString());
 			ApplyErrorCaptureAnswer(Parsed);
+			ApplyPositionSamplingAnswer(Parsed);
 
 			Log(TEXT("session ready"));
 			OnSessionReady.Broadcast();
@@ -2287,6 +2451,9 @@ void URavensightSubsystem::OnApplicationWillDeactivate()
 
 void URavensightSubsystem::OnApplicationWillEnterBackground()
 {
+	// No position is sampled while the app is away, on any platform.
+	bAppInBackground = true;
+
 	if (!bInitialized || !bStarted || !Queue.IsActive() || bStoppedForRun)
 	{
 		return;
@@ -2325,6 +2492,8 @@ void URavensightSubsystem::OnApplicationWillEnterBackground()
 
 void URavensightSubsystem::OnApplicationEnteredForeground()
 {
+	bAppInBackground = false;
+
 	if (!bInitialized)
 	{
 		return;
@@ -2873,6 +3042,8 @@ FString URavensightSubsystem::GetConfigJson(const FString& Key, const FString& F
 }
 
 #include "RavensightReportHash.h"
+#include "RavensightUploadHost.h"
+#include "Misc/EngineVersionComparison.h"
 
 
 FString URavensightSubsystem::PrepareReport(const FString& ClientId, const FString& Message, const FString& Category, const TArray<uint8>& Screenshot)
@@ -2950,7 +3121,9 @@ void URavensightSubsystem::SendReportStep(const FString& Handle, const TSharedPt
         if (Step == TEXT("upload"))
         {
             FString Url; const TSharedPtr<FJsonObject>* Fields = nullptr;
-            if (!Body->TryGetStringField(TEXT("url"), Url) || !Url.StartsWith(TEXT("https://")) || Url.Len() < 9 || Url.Contains(TEXT("@")) || Url.Contains(TEXT("\\")) || Url.Contains(TEXT("\r")) || Url.Contains(TEXT("\n")) || Url.Contains(TEXT(" ")) || Url.Contains(TEXT("\t")) || Url[8] == TCHAR('/') || !Body->TryGetObjectField(TEXT("fields"), Fields) || (*Fields)->Values.Num() > 32) { Fail(TEXT("invalid_upload")); return; }
+            // Upload host check, version 1 (RavensightUploadHost.h), before any request exists:
+            // a refused address sends nothing and fails with invalid_upload.
+            if (!Body->TryGetStringField(TEXT("url"), Url) || !RavensightUploadHost::IsAllowed(*Url, static_cast<std::size_t>(Url.Len())) || !Body->TryGetObjectField(TEXT("fields"), Fields) || (*Fields)->Values.Num() > 32) { Fail(TEXT("invalid_upload")); return; }
             const FString Boundary = TEXT("rs-") + FGuid::NewGuid().ToString(EGuidFormats::Digits);
             TArray<uint8> Bytes;
             auto Append = [&](const FString& Text) { const FTCHARToUTF8 Utf8(*Text); Bytes.Append(reinterpret_cast<const uint8*>(Utf8.Get()), Utf8.Length()); };
@@ -2966,9 +3139,25 @@ void URavensightSubsystem::SendReportStep(const FString& Handle, const TSharedPt
             // Fresh request, deliberately bypasses MakeRequest: no API/playtest/session credentials.
             const auto Upload = RavensightTransport::CreateRequest(); Upload->SetURL(Url); Upload->SetVerb(TEXT("POST")); Upload->SetTimeout(30.0f);
             Upload->SetHeader(TEXT("Content-Type"), TEXT("multipart/form-data; boundary=") + Boundary); Upload->SetContent(Bytes);
-            Upload->OnProcessRequestComplete().BindWeakLambda(this, [this, Handle, Report](FHttpRequestPtr, FHttpResponsePtr Uploaded, bool bOk)
+            // Redirects: an upload must never follow one, and any answer outside 2xx (a 3xx included)
+            // is upload_failed. The engine's HTTP module has no per-request switch for that: its
+            // libcurl backend sets CURLOPT_FOLLOWLOCATION on every request, and the WinHttp and
+            // Apple backends follow by the platform's default. So the address is checked above
+            // before anything is sent, and a finished upload whose effective address differs from
+            // the one sent (the module followed a redirect) counts as upload_failed and is never
+            // finalized. That cannot unsend a body a 307 or 308 carried on; the check above, on an
+            // address that came from our own API, is what keeps the first hop ours.
+            Upload->OnProcessRequestComplete().BindWeakLambda(this, [this, Handle, Report, Url](FHttpRequestPtr, FHttpResponsePtr Uploaded, bool bOk)
             {
-                if (!CanSendReport(Report) || !bOk || !Uploaded.IsValid() || Uploaded->GetResponseCode() < 200 || Uploaded->GetResponseCode() >= 300) { Report->bBusy = false; OnReportResult.Broadcast(Handle, TEXT(""), TEXT(""), TEXT("upload_failed")); return; }
+                bool bRedirected = false;
+#if !UE_VERSION_OLDER_THAN(5, 4, 0)
+                if (Uploaded.IsValid())
+                {
+                    const FString& Effective = Uploaded->GetEffectiveURL();
+                    bRedirected = RavensightUploadHost::WasRedirected(*Url, static_cast<std::size_t>(Url.Len()), *Effective, static_cast<std::size_t>(Effective.Len()));
+                }
+#endif
+                if (!CanSendReport(Report) || !bOk || !Uploaded.IsValid() || bRedirected || Uploaded->GetResponseCode() < 200 || Uploaded->GetResponseCode() >= 300) { Report->bBusy = false; OnReportResult.Broadcast(Handle, TEXT(""), TEXT(""), TEXT("upload_failed")); return; }
                 Report->bUploaded = true; SendReportStep(Handle, Report, TEXT("finalize"));
             });
             if (!RavensightTransport::Send(Upload)) Fail(TEXT("upload_not_started"));

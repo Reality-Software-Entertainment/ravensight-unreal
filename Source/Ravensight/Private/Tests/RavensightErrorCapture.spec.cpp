@@ -7,6 +7,8 @@
 //
 // Runs in the editor ("Ravensight.ErrorCapture") and under Tools/host-check.
 
+#include <chrono>
+
 #include "Misc/AutomationTest.h"
 #include "RavensightErrorCapture.h"
 #include "RavensightScrubVectorsMeta.inl"
@@ -105,8 +107,39 @@ void FRavensightErrorCaptureSpec::Define()
 				++Count;
 			}
 			TestTrue("fixture has cases", Count > 0);
-			TestEqual("fixture version", RavensightScrubVectorsVersion, 7);
-			TestTrue("fixture has at least 70 cases", RavensightScrubVectorsCount >= 70 && Count == RavensightScrubVectorsCount);
+			TestEqual("fixture version", RavensightScrubVectorsVersion, 8);
+			TestTrue("fixture has exactly 132 cases", RavensightScrubVectorsCount == 132 && Count == RavensightScrubVectorsCount);
+		});
+
+		It("scrubs every shared timing case in bounded time (contract version 8)", [this]()
+		{
+			struct FTiming { const TCHAR* Name; const TCHAR* Prefix; const TCHAR* Repeat; int32 RepeatUnits; const TCHAR* Suffix; };
+			static const FTiming Cases[] = {
+#include "RavensightScrubTiming.inl"
+			};
+			int32 Count = 0;
+			for (const FTiming& Case : Cases)
+			{
+				// prefix + repeat until it is at least the length in UTF-16 units + suffix.
+				const int32 Times = (RavensightScrubTimingLength + Case.RepeatUnits - 1) / Case.RepeatUnits;
+				FString Input(Case.Prefix);
+				const FString Unit(Case.Repeat);
+				for (int32 Index = 0; Index < Times; ++Index)
+				{
+					Input += Unit;
+				}
+				Input += FString(Case.Suffix);
+				const auto Started = std::chrono::steady_clock::now();
+				const FString Out = RavensightErrors::Scrub(Input);
+				const double Ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - Started).count();
+				if (Ms >= RavensightScrubTimingMaxMs)
+				{
+					AddError(FString(TEXT("timing ")) + FString(Case.Name) + TEXT(": too slow"));
+				}
+				TestTrue("timing case produced text", Out.Len() > 0);
+				++Count;
+			}
+			TestTrue("every timing case ran", Count == RavensightScrubTimingCount && Count == 51);
 		});
 
 		It("keeps file paths with digits but not secrets with slashes", [this]()
