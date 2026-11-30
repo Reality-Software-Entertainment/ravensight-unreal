@@ -53,6 +53,16 @@ public:
 		LastReportError = Error;
 	}
 
+	/** A Blueprint style position getter for SamplePositionsWithDelegate. */
+	UFUNCTION()
+	bool HandlePosition(double& X, double& Y, FString& Level)
+	{
+		X = 3.0;
+		Y = 4.0;
+		Level = TEXT("bp_level");
+		return true;
+	}
+
 	TArray<FString> FlushFailedReasons;
 	TArray<FString> TrackingDisabledSources;
 

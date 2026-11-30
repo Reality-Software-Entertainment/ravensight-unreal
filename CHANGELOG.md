@@ -2,7 +2,31 @@
 
 All notable changes to this plugin are documented here.
 
-## [0.6.2] - 2026-11-29
+## [0.7.0] - 2026-11-29
+
+Sampled positions for Level heatmaps.
+
+### Added
+
+* `SamplePositions(TFunction<TOptional<FRavensightPosition>()>)`, its
+  Blueprint form **Sample Positions** (`SamplePositionsWithDelegate`),
+  `StopSamplingPositions()`, `IsSamplingPositions()` and
+  `GetPositionSampleInterval()`. The getter runs on the game thread from
+  the core ticker and returns X and Y in the game's units and the level
+  name, or nothing when there is nothing to sample.
+* The plugin reads `positionSampling.intervalSeconds` from the settings and
+  session answers. Only 2, 5, 10, 30 and 60 turn sampling on; absent, 0, 1
+  or anything else is off, so nothing is sent until the studio turns it on.
+  A new interval restarts the timer and 0 stops it.
+* Each sample is one `rs_position` event with `rs_kind` `position`, `rs_x`,
+  `rs_y` and `level`, queued like any other event, so consent and batching
+  apply. At most 3,600 samples a session, counted again when a new session
+  opens; none without a key, without consent, while tracking is off or
+  while the app is in the background. A position that is not usable, or a
+  Blueprint getter whose object is gone, sends nothing and warns once.
+* `RavensightTyped::BuildPosition`: `position` is a known `rs_kind`.
+  The engine-free `RavensightPositions.h` holds the rules and the sampler,
+  checked by the host check and a new `Ravensight.Positions` spec.
 
 Error capture scrub contract version 8.
 
@@ -30,7 +54,6 @@ Error capture scrub contract version 8.
   8 (132 cases), and the spec runs its 51 timing cases: 100,000 characters
   each, scrubbed inside the 3 second limit. The generator writes them to
   `RavensightScrubTiming.inl` and now writes characters outside the BMP.
-## Unreleased
 
 ### Changed
 

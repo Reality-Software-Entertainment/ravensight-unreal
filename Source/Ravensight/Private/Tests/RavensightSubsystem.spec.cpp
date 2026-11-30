@@ -40,6 +40,10 @@
 #include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
 #include "RavensightLogCapture.h"
+#include "RavensightPositions.h"
+#include "HAL/PlatformTime.h"
+#include "Misc/CoreDelegates.h"
+#include "UObject/UObjectGlobals.h"
 
 namespace
 {
@@ -352,6 +356,16 @@ BEGIN_DEFINE_SPEC(
 	/** Accepts every batch sent so far, flushes, accepts again, and returns the data of every "error" event sent. */
 	TArray<TSharedPtr<FJsonObject>> FlushErrors(URavensightSubsystem* Subsystem);
 
+	/** As FlushErrors, for every event with this name. */
+	TArray<TSharedPtr<FJsonObject>> FlushNamed(URavensightSubsystem* Subsystem, const FString& Name);
+
+	/** Init, answers the settings check and the session with these bodies, and returns the subsystem. */
+	URavensightSubsystem* StartWith(const FString& SettingsBody, const FString& SessionBody);
+
+	/** Answers the batches in flight, then ResetDeviceId and a flush open a new session, answered with SessionBody. */
+	void OpenNewSession(URavensightSubsystem* Subsystem, const FString& SessionBody);
+	TSet<IHttpRequest*> AnsweredBatches;
+
 END_DEFINE_SPEC(FRavensightSubsystemSpec)
 
 URavensightSubsystem* FRavensightSubsystemSpec::StartInstance()
@@ -407,6 +421,66 @@ URavensightSubsystem* FRavensightSubsystemSpec::StartReady()
 		Answer(Requests.Last(), 201, TEXT("{\"token\":\"tok_spec\",\"expiresIn\":3600}"));
 	}
 	return Subsystem;
+}
+
+TArray<TSharedPtr<FJsonObject>> FRavensightSubsystemSpec::FlushNamed(URavensightSubsystem* Subsystem, const FString& Name)
+{
+	TArray<TSharedPtr<FJsonObject>> Found;
+	TSet<IHttpRequest*> Seen;
+	for (int32 Round = 0; Round < 3; ++Round)
+	{
+		for (const FHttpRequestPtr& Batch : Batches(Requests))
+		{
+			if (Seen.Contains(Batch.Get()))
+			{
+				continue;
+			}
+			Seen.Add(Batch.Get());
+			Found.Append(EventDataNamed(Batch, Name));
+			Answer(Batch, 202, TEXT("{\"accepted\":1}"));
+		}
+		Subsystem->Flush();
+	}
+	return Found;
+}
+
+URavensightSubsystem* FRavensightSubsystemSpec::StartWith(const FString& SettingsBody, const FString& SessionBody)
+{
+	URavensightSubsystem* Subsystem = StartInstance();
+	Subsystem->Init(SpecKey);
+	if (Requests.Num() >= 1 && Requests.Last()->GetURL().EndsWith(TEXT("/api/v1/settings")))
+	{
+		Answer(Requests.Last(), 200, SettingsBody);
+	}
+	if (Requests.Num() >= 1 && Requests.Last()->GetURL().EndsWith(TEXT("/api/v1/session")))
+	{
+		Answer(Requests.Last(), 201, SessionBody);
+	}
+	return Subsystem;
+}
+
+void FRavensightSubsystemSpec::OpenNewSession(URavensightSubsystem* Subsystem, const FString& SessionBody)
+{
+	const int32 SessionsBefore = SessionRequests(Requests).Num();
+	Subsystem->ResetDeviceId();
+	Subsystem->TrackEvent(TEXT("after_reset"), TMap<FString, FString>());
+	// A batch in flight holds the next flush back: answer each one once (an
+	// answer from before the reset only ends that flight), then flush.
+	for (int32 Round = 0; Round < 5 && SessionRequests(Requests).Num() == SessionsBefore; ++Round)
+	{
+		for (const FHttpRequestPtr& Batch : Batches(Requests))
+		{
+			if (AnsweredBatches.Contains(Batch.Get())) continue;
+			AnsweredBatches.Add(Batch.Get());
+			Answer(Batch, 202, TEXT("{\"accepted\":1}"));
+		}
+		Subsystem->Flush();
+	}
+	const TArray<FHttpRequestPtr> Sessions = SessionRequests(Requests);
+	if (Sessions.Num() > SessionsBefore)
+	{
+		Answer(Sessions.Last(), 201, SessionBody);
+	}
 }
 
 TArray<TSharedPtr<FJsonObject>> FRavensightSubsystemSpec::FlushErrors(URavensightSubsystem* Subsystem)
@@ -488,6 +562,7 @@ void FRavensightSubsystemSpec::Define()
 
 	AfterEach([this]()
 	{
+		AnsweredBatches.Reset();
 		while (GameInstances.Num() > 0)
 		{
 			StopInstance(GameInstances.Last()->GetSubsystem<URavensightSubsystem>());
@@ -1895,6 +1970,246 @@ void FRavensightSubsystemSpec::Define()
 			}
 			TestEqual(TEXT("one ensure event"), Ensures, 1);
 			TestEqual(TEXT("nothing else from the ensure block"), Errors.Num(), 1);
+		});
+	});
+
+
+	Describe("sampled positions", [this]()
+	{
+		const FString Plain = TEXT("{\"trackingEnabled\":true}");
+		const FString SessionEvery5 = TEXT("{\"token\":\"tok_pos\",\"expiresIn\":3600,\"positionSampling\":{\"intervalSeconds\":5}}");
+		auto Here = []() -> TOptional<FRavensightPosition> { return FRavensightPosition(10.5, -2, TEXT("cave_2")); };
+
+		It("is off by default: no interval from the server, no sample", [this, Here]()
+		{
+			URavensightSubsystem* Subsystem = StartReady();
+			TestEqual(TEXT("interval"), Subsystem->GetPositionSampleInterval(), 0);
+			TestTrue(TEXT("getter taken"), Subsystem->SamplePositions(Here));
+			TestFalse(TEXT("not sampling"), Subsystem->IsSamplingPositions());
+			const double Now = FPlatformTime::Seconds();
+			TestFalse(TEXT("no tick"), Subsystem->TickPositionSampling(Now + 600));
+			TestEqual(TEXT("none sent"), FlushNamed(Subsystem, TEXT("rs_position")).Num(), 0);
+		});
+
+		It("turns on from the session answer and sends exactly rs_position with rs_kind, rs_x, rs_y and level", [this, Plain, SessionEvery5, Here]()
+		{
+			URavensightSubsystem* Subsystem = StartWith(Plain, SessionEvery5);
+			TestEqual(TEXT("interval"), Subsystem->GetPositionSampleInterval(), 5);
+			Subsystem->SamplePositions(Here);
+			TestTrue(TEXT("sampling"), Subsystem->IsSamplingPositions());
+			const double Now = FPlatformTime::Seconds();
+			TestFalse(TEXT("not before the interval"), Subsystem->TickPositionSampling(Now + 4));
+			TestTrue(TEXT("at the interval"), Subsystem->TickPositionSampling(Now + 5.5));
+
+			const TArray<TSharedPtr<FJsonObject>> Sent = FlushNamed(Subsystem, TEXT("rs_position"));
+			if (!TestEqual(TEXT("one sample"), Sent.Num(), 1)) return;
+			const TSharedPtr<FJsonObject>& Data = Sent[0];
+			TestEqual(TEXT("kind"), Data->GetStringField(TEXT("rs_kind")), FString(TEXT("position")));
+			TestEqual(TEXT("x"), Data->GetNumberField(TEXT("rs_x")), 10.5);
+			TestEqual(TEXT("y"), Data->GetNumberField(TEXT("rs_y")), -2.0);
+			TestEqual(TEXT("level"), Data->GetStringField(TEXT("level")), FString(TEXT("cave_2")));
+			TestTrue(TEXT("an event id"), Data->HasField(TEXT("rs_event_id")));
+			TestEqual(TEXT("nothing else"), Data->Values.Num(), 5);
+		});
+
+		It("turns on from the settings answer, restarts on a new interval and stops on 0", [this, Here]()
+		{
+			URavensightSubsystem* Subsystem = StartInstance();
+			Subsystem->Init(SpecKey);
+			if (!TestEqual(TEXT("settings request"), Requests.Num(), 1)) return;
+			Answer(Requests[0], 200, TEXT("{\"trackingEnabled\":true,\"positionSampling\":{\"intervalSeconds\":10}}"));
+			TestEqual(TEXT("on from settings"), Subsystem->GetPositionSampleInterval(), 10);
+			Subsystem->SamplePositions(Here);
+			TestTrue(TEXT("sampling"), Subsystem->IsSamplingPositions());
+
+			if (!TestEqual(TEXT("session request"), Requests.Num(), 2)) return;
+			Answer(Requests[1], 201, TEXT("{\"token\":\"tok_a\",\"expiresIn\":3600,\"positionSampling\":{\"intervalSeconds\":30}}"));
+			TestEqual(TEXT("the session's interval"), Subsystem->GetPositionSampleInterval(), 30);
+			const double Now = FPlatformTime::Seconds();
+			TestFalse(TEXT("restarted: not at 10"), Subsystem->TickPositionSampling(Now + 11));
+			TestTrue(TEXT("at 30"), Subsystem->TickPositionSampling(Now + 31));
+
+			// A new session (a new device id) whose answer says 0.
+			OpenNewSession(Subsystem, TEXT("{\"token\":\"tok_b\",\"expiresIn\":3600,\"positionSampling\":{\"intervalSeconds\":0}}"));
+			if (!TestEqual(TEXT("a second session"), SessionRequests(Requests).Num(), 2)) return;
+			TestEqual(TEXT("off"), Subsystem->GetPositionSampleInterval(), 0);
+			TestFalse(TEXT("stopped"), Subsystem->IsSamplingPositions());
+			TestFalse(TEXT("no tick"), Subsystem->TickPositionSampling(Now + 600));
+		});
+
+		It("treats 1 and every value outside the set as off", [this, Plain, Here]()
+		{
+			const TCHAR* Answers[] = {
+				TEXT("{\"intervalSeconds\":1}"), TEXT("{\"intervalSeconds\":3}"), TEXT("{\"intervalSeconds\":0.5}"),
+				TEXT("{\"intervalSeconds\":-5}"), TEXT("{\"intervalSeconds\":120}"), TEXT("{\"intervalSeconds\":\"5\"}"),
+				TEXT("{\"intervalSeconds\":null}"), TEXT("{}"), TEXT("\"yes\""), TEXT("5"),
+			};
+			for (const TCHAR* Value : Answers)
+			{
+				Requests.Reset();
+				URavensightSubsystem* Subsystem = StartWith(Plain,
+					FString(TEXT("{\"token\":\"tok_x\",\"expiresIn\":3600,\"positionSampling\":")) + Value + TEXT("}"));
+				Subsystem->SamplePositions(Here);
+				TestEqual(Value, Subsystem->GetPositionSampleInterval(), 0);
+				TestFalse(Value, Subsystem->IsSamplingPositions());
+			}
+		});
+
+		It("sends at most 3,600 a session and counts again in a new session", [this, Plain, SessionEvery5, Here]()
+		{
+			URavensightSubsystem* Subsystem = StartWith(Plain, SessionEvery5);
+			Subsystem->SamplePositions(Here);
+			double Now = FPlatformTime::Seconds();
+			int32 Sent = 0;
+			for (int32 Index = 0; Index < RavensightPositions::MaxSamplesPerSession + 5; ++Index)
+			{
+				Now += 5.0;
+				if (Subsystem->TickPositionSampling(Now)) ++Sent;
+			}
+			TestEqual(TEXT("3,600"), Sent, 3600);
+			TestEqual(TEXT("counted"), Subsystem->GetPositionSampler().GetSamplesThisSession(), 3600);
+
+			OpenNewSession(Subsystem, SessionEvery5);
+			if (!TestEqual(TEXT("a second session"), SessionRequests(Requests).Num(), 2)) return;
+			Now += 5.0;
+			TestTrue(TEXT("a new session starts a new count"), Subsystem->TickPositionSampling(Now));
+			TestEqual(TEXT("one this session"), Subsystem->GetPositionSampler().GetSamplesThisSession(), 1);
+		});
+
+		It("sends nothing before an Opt In yes", [this, Here]()
+		{
+			GetMutableDefault<URavensightSettings>()->Consent = ERavensightConsent::OptIn;
+			GConfig->RemoveKey(SaveSection, TrackingEnabledKey, GGameUserSettingsIni);
+			GConfig->RemoveKey(SaveSection, OptInKey, GGameUserSettingsIni);
+			URavensightSubsystem* Subsystem = StartInstance();
+			Subsystem->Init(SpecKey);
+			Subsystem->SamplePositions(Here);
+			TestFalse(TEXT("no sample"), Subsystem->TickPositionSampling(FPlatformTime::Seconds() + 600));
+			TestEqual(TEXT("no request before the yes"), Requests.Num(), 0);
+			TestEqual(TEXT("nothing queued"), Subsystem->GetQueuedEventCount(), 0);
+		});
+
+		It("stops sending when the player opts out", [this, Plain, SessionEvery5, Here]()
+		{
+			URavensightSubsystem* Subsystem = StartWith(Plain, SessionEvery5);
+			Subsystem->SamplePositions(Here);
+			const double Now = FPlatformTime::Seconds();
+			TestTrue(TEXT("sends while opted in"), Subsystem->TickPositionSampling(Now + 5.5));
+			Subsystem->SetTrackingEnabled(false);
+			TestFalse(TEXT("opted out"), Subsystem->TickPositionSampling(Now + 11));
+		});
+
+		It("sends nothing without a key", [this, Here]()
+		{
+			URavensightSubsystem* Subsystem = StartInstance();
+			Subsystem->Init(FString());
+			Subsystem->SamplePositions(Here);
+			TestFalse(TEXT("no key"), Subsystem->TickPositionSampling(FPlatformTime::Seconds() + 600));
+			TestEqual(TEXT("no request"), Requests.Num(), 0);
+		});
+
+		It("sends nothing while the game has switched it off, and again once it is back on", [this, Plain, SessionEvery5, Here]()
+		{
+			URavensightSubsystem* Subsystem = StartWith(Plain, SessionEvery5);
+			Subsystem->SamplePositions(Here);
+			const double Now = FPlatformTime::Seconds();
+			Subsystem->SetEnabled(false);
+			TestFalse(TEXT("disabled"), Subsystem->TickPositionSampling(Now + 5.5));
+			Subsystem->SetEnabled(true);
+			AddInfo(FString::Printf(TEXT("after SetEnabled(true): IsTrackingActive=%d IsEnabled=%d status=%s"),
+				Subsystem->IsTrackingActive() ? 1 : 0, Subsystem->IsEnabled() ? 1 : 0, *Subsystem->GetStatusReason()));
+			TestTrue(TEXT("enabled again"), Subsystem->TickPositionSampling(Now + 11));
+		});
+
+		It("sends nothing once the server switches tracking off", [this, Here]()
+		{
+			URavensightSubsystem* Subsystem = StartWith(
+				TEXT("{\"trackingEnabled\":false,\"positionSampling\":{\"intervalSeconds\":5}}"), FString());
+			Subsystem->SamplePositions(Here);
+			TestFalse(TEXT("tracking off"), Subsystem->TickPositionSampling(FPlatformTime::Seconds() + 600));
+			TestEqual(TEXT("no batch"), Batches(Requests).Num(), 0);
+		});
+
+		It("sends nothing while the app is in the background", [this, Plain, SessionEvery5, Here]()
+		{
+			URavensightSubsystem* Subsystem = StartWith(Plain, SessionEvery5);
+			Subsystem->SamplePositions(Here);
+			const double Now = FPlatformTime::Seconds();
+			FCoreDelegates::ApplicationWillEnterBackgroundDelegate.Broadcast();
+			TestFalse(TEXT("in the background"), Subsystem->TickPositionSampling(Now + 5.5));
+			FCoreDelegates::ApplicationHasEnteredForegroundDelegate.Broadcast();
+			TestTrue(TEXT("back"), Subsystem->TickPositionSampling(Now + 11));
+		});
+
+		It("sends nothing and does not warn for an unset answer from the getter", [this, Plain, SessionEvery5]()
+		{
+			URavensightSubsystem* Subsystem = StartWith(Plain, SessionEvery5);
+			Subsystem->SamplePositions([]() { return TOptional<FRavensightPosition>(); });
+			const double Now = FPlatformTime::Seconds();
+			TestFalse(TEXT("nothing"), Subsystem->TickPositionSampling(Now + 5.5));
+			TestFalse(TEXT("still nothing"), Subsystem->TickPositionSampling(Now + 11));
+			TestEqual(TEXT("none sent"), FlushNamed(Subsystem, TEXT("rs_position")).Num(), 0);
+		});
+
+		It("sends nothing for a bad position and warns once", [this, Plain, SessionEvery5]()
+		{
+			AddExpectedMessagePlain(TEXT("SamplePositions: the getter must give"), EAutomationExpectedMessageFlags::Contains, 1);
+			URavensightSubsystem* Subsystem = StartWith(Plain, SessionEvery5);
+			const FRavensightPosition Bad[] = {
+				FRavensightPosition(TNumericLimits<double>::Max() * 2.0, 0, TEXT("a")),
+				FRavensightPosition(1, 2, FString()),
+				FRavensightPosition(),
+			};
+			double Now = FPlatformTime::Seconds();
+			for (const FRavensightPosition& Value : Bad)
+			{
+				Subsystem->SamplePositions([Value]() { return TOptional<FRavensightPosition>(Value); });
+				Now += 5.5;
+				TestFalse(TEXT("not sent"), Subsystem->TickPositionSampling(Now));
+			}
+			TestEqual(TEXT("none sent"), FlushNamed(Subsystem, TEXT("rs_position")).Num(), 0);
+		});
+
+		It("treats a Blueprint delegate whose object is gone as no sample and warns once", [this, Plain, SessionEvery5]()
+		{
+			AddExpectedMessagePlain(TEXT("the position delegate is no longer bound"), EAutomationExpectedMessageFlags::Contains, 1);
+			URavensightSubsystem* Subsystem = StartWith(Plain, SessionEvery5);
+			FRavensightPositionDelegate Unbound;
+			TestFalse(TEXT("an unbound delegate is refused"), Subsystem->SamplePositionsWithDelegate(Unbound));
+
+			URavensightSpecListener* Owner = NewObject<URavensightSpecListener>();
+			FRavensightPositionDelegate Bound;
+			Bound.BindUFunction(Owner, TEXT("HandlePosition"));
+			TestTrue(TEXT("a bound delegate is taken"), Subsystem->SamplePositionsWithDelegate(Bound));
+			double Now = FPlatformTime::Seconds() + 5.5;
+			TestTrue(TEXT("sampled through the delegate"), Subsystem->TickPositionSampling(Now));
+
+			Owner->MarkAsGarbage();
+			CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
+			Now += 5.5;
+			TestFalse(TEXT("gone: nothing"), Subsystem->TickPositionSampling(Now));
+			Now += 5.5;
+			TestFalse(TEXT("still nothing"), Subsystem->TickPositionSampling(Now));
+			const TArray<TSharedPtr<FJsonObject>> Sent = FlushNamed(Subsystem, TEXT("rs_position"));
+			if (!TestEqual(TEXT("one sample"), Sent.Num(), 1)) return;
+			TestEqual(TEXT("level from the delegate"), Sent[0]->GetStringField(TEXT("level")), FString(TEXT("bp_level")));
+		});
+
+		It("stops on StopSamplingPositions and for good when the subsystem shuts down", [this, Plain, SessionEvery5, Here]()
+		{
+			URavensightSubsystem* Subsystem = StartWith(Plain, SessionEvery5);
+			TestFalse(TEXT("an unset getter is refused"), Subsystem->SamplePositions(TFunction<TOptional<FRavensightPosition>()>()));
+			Subsystem->SamplePositions(Here);
+			TestTrue(TEXT("sampling"), Subsystem->IsSamplingPositions());
+			Subsystem->StopSamplingPositions();
+			TestFalse(TEXT("stopped"), Subsystem->IsSamplingPositions());
+			TestFalse(TEXT("no tick"), Subsystem->TickPositionSampling(FPlatformTime::Seconds() + 600));
+
+			Subsystem->SamplePositions(Here);
+			TestTrue(TEXT("again"), Subsystem->IsSamplingPositions());
+			StopInstance(Subsystem);
+			TestFalse(TEXT("shut down"), Subsystem->IsSamplingPositions());
+			TestFalse(TEXT("refused after shutdown"), Subsystem->SamplePositions(Here));
 		});
 	});
 

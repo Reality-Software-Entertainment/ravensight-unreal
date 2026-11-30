@@ -8,12 +8,14 @@
 #include "Interfaces/IHttpRequest.h"
 #include "RavensightErrorCapture.h"
 #include "RavensightIdentify.h"
+#include "RavensightPositions.h"
 #include "RavensightProtocol.h"
 #include "RavensightQueue.h"
 #include "RavensightQueueFile.h"
 #include "RavensightSettings.h"
 #include "RavensightTypedEvents.h"
 #include "Subsystems/GameInstanceSubsystem.h"
+#include "Templates/Function.h"
 #include "RavensightSubsystem.generated.h"
 
 class FJsonObject;
@@ -31,6 +33,13 @@ struct FRavensightPreparedReport
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_FourParams(FRavensightReportResult, const FString&, Handle, const FString&, Status, const FString&, ReportId, const FString&, Error);
 
 DECLARE_LOG_CATEGORY_EXTERN(LogRavensight, Log, All);
+
+/**
+ * The Blueprint form of a position getter for SamplePositionsWithDelegate.
+ * Fill X, Y (the game's units) and Level and return true, or return false
+ * when there is nothing to sample (a menu, a cutscene).
+ */
+DECLARE_DYNAMIC_DELEGATE_RetVal_ThreeParams(bool, FRavensightPositionDelegate, double&, X, double&, Y, FString&, Level);
 
 /** Fired once a session token has been issued and events can go out. */
 DECLARE_DYNAMIC_MULTICAST_DELEGATE(FRavensightSessionReady);
@@ -316,6 +325,53 @@ public:
 	/** The engine-free capture state, for tests and debug overlays. */
 	const FRavensightErrorPipeline& GetErrorPipeline() const { return ErrorPipeline; }
 
+	// --- Sampled positions (Level heatmaps) ------------------------------
+
+	/**
+	 * Samples where the player is, at the interval the studio sets in the
+	 * game's settings (positionSampling on the settings and session answers;
+	 * absent or 0 is off, so nothing is sent until it is turned on). The
+	 * getter runs on the game thread, from the core ticker, once per
+	 * interval, and returns the position or an unset TOptional when there is
+	 * nothing to sample. Each sample is one rs_position event with rs_kind
+	 * position, rs_x, rs_y and level, queued like any other event, so
+	 * consent and batching apply. At most 3,600 a session; none without a
+	 * key or consent, while tracking is off, or while the app is in the
+	 * background. A position with X or Y not finite, or no level name, is
+	 * not sent and logs one warning. Calling it again replaces the getter.
+	 * Returns false for an unset getter or once the subsystem is shutting down.
+	 */
+	bool SamplePositions(TFunction<TOptional<FRavensightPosition>()> GetPosition);
+
+	/**
+	 * The Blueprint form of SamplePositions. An unbound delegate (its object
+	 * gone) sends nothing and logs one warning.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "Ravensight|Heatmaps", meta = (DisplayName = "Sample Positions"))
+	bool SamplePositionsWithDelegate(FRavensightPositionDelegate GetPosition);
+
+	/** Stops sampling positions. Safe to call at any time. */
+	UFUNCTION(BlueprintCallable, Category = "Ravensight|Heatmaps")
+	void StopSamplingPositions();
+
+	/** True while a getter is set and the server's interval is on. */
+	UFUNCTION(BlueprintPure, Category = "Ravensight|Heatmaps")
+	bool IsSamplingPositions() const;
+
+	/** The interval the server gave, in seconds; 0 is off. */
+	UFUNCTION(BlueprintPure, Category = "Ravensight|Heatmaps")
+	int32 GetPositionSampleInterval() const;
+
+	/**
+	 * One step of the sampling timer at NowSeconds (FPlatformTime::Seconds).
+	 * The core ticker calls it; it is public so a game or a test can drive it
+	 * from its own tick. Game thread only. True when a sample was queued.
+	 */
+	bool TickPositionSampling(double NowSeconds);
+
+	/** The engine-free sampling state, for tests and debug overlays. */
+	const FRavensightPositionSampler& GetPositionSampler() const { return PositionSampler; }
+
 	/** Sends queued events now, ignoring the retry window. */
 	UFUNCTION(BlueprintCallable, Category = "Ravensight")
 	void Flush();
@@ -484,7 +540,7 @@ public:
 	/** Accepts a bare host or a full /api/v1 base and always returns the versioned base. */
 	static FString NormalizeApiUrl(const FString& InUrl);
 
-	/** The plugin version, "0.6.2". */
+	/** The plugin version, "0.7.0". */
 	static FString GetSdkVersion() { return RavensightVersion::Sdk; }
 
 private:
@@ -547,6 +603,16 @@ private:
 
 	/** Reads errorCapture { enabled, trail } from a settings or session answer. Absent means on. */
 	void ApplyErrorCaptureAnswer(const TSharedPtr<FJsonObject>& Answer);
+
+	/** Reads positionSampling { intervalSeconds } from a settings or session answer. Absent or unknown is off. */
+	void ApplyPositionSamplingAnswer(const TSharedPtr<FJsonObject>& Answer);
+
+	/** Adds or removes the core ticker to match the sampler. */
+	void SyncPositionTicker();
+	bool OnPositionTick(float DeltaTime);
+
+	/** Calls the getter and queues one sample. Never crashes on a bad answer. */
+	bool SamplePositionNow();
 
 	/** Moves what the hooks saw through the caps into the queue. Game thread. */
 	void DrainErrors();
@@ -794,6 +860,15 @@ private:
 	bool bErrorPipelineStarted = false;
 	TSharedPtr<FRavensightLogCapture> LogCapture;
 	FTSTicker::FDelegateHandle ErrorTickerHandle;
+
+	/** Sampled positions: the game's getter (C++ or Blueprint), the engine-free state and the ticker. */
+	TFunction<TOptional<FRavensightPosition>()> PositionGetter;
+	FRavensightPositionDelegate PositionDelegate;
+	FRavensightPositionSampler PositionSampler;
+	FTSTicker::FDelegateHandle PositionTickerHandle;
+
+	/** True between ApplicationWillEnterBackground and ApplicationHasEnteredForeground, on every platform. */
+	bool bAppInBackground = false;
 
 	/** Milliseconds from process start to Init, or 0 when unknown. */
 	double BootMs = 0.0;

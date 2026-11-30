@@ -15,7 +15,7 @@ Publishing, tags, marketplace submission and deployments remain held pending
 owner approval. Older README test counts describe their earlier branch runs;
 this file records the combined candidate.
 
-## 0.6.2 scrub contract version 8 (November 29, 2026)
+## 0.7.0 scrub contract version 8 (November 29, 2026; shipped in 0.7.0 with sampled positions and the upload host check)
 
 Branch `feat/r16-scrub8`. The fixture is version 8 (132 cases, 51 timing cases).
 On the version 7 code at least 18 cases failed (URLs after `_` or a digit, nested
@@ -133,3 +133,37 @@ No pushes, tags, marketplace submissions, publishing or remote deployments were 
   case among them.
 - Fake transport only: no live Ravensight service, packaged game or device
   was used.
+
+## 0.7.0: sampled positions for Level heatmaps (November 29, 2026)
+
+Branch `feat/r16-heat`, on main at a630edd (0.6.1), built to the Level
+heatmaps contract, phase 3 (the JS SDK 0.13.0 is the reference, except that
+1 second is off here, as the server never answers it). Checked with Unreal
+Engine 5.8 and Xcode 27.2 on an Apple silicon Mac, in a scratch host project
+with the plugin copied under `Plugins/`:
+
+- `Build.sh HostGameEditor Mac Development` with warnings and shadowed
+  variables as errors: UHT and the build passed with no warnings, the
+  Blueprint delegate form (`FRavensightPositionDelegate`, out parameters)
+  included.
+- `UnrealEditor-Cmd ... Automation RunTests Ravensight`: 260 tests, 260
+  passed (237 clean, 23 with expected warnings), 0 failed. 25 of them are
+  new: 10 in `Ravensight.Positions` (engine free) and 15 in
+  `Ravensight.Subsystem.sampled positions` (off by default, on from the
+  settings and the session answer, a new interval restarts the timer and 0
+  stops it, 1 and every other value is off, the 3,600 cap and its reset in a
+  new session, before an Opt In yes, an opt-out, no key, the game's switch,
+  tracking off on the server, the app in the background, an unset answer, a
+  bad position and a gone Blueprint delegate (each warns once), stop and
+  shutdown, and the event name and data exactly).
+- The automatic error capture case that still expected `rs_severity`
+  `warning` for an `Error` line now expects `error`, the 0.6.1 behaviour; it
+  failed on 0.6.1 main before this change.
+- `RunUAT.sh BuildPlugin -TargetPlatforms=Mac`: succeeded for the editor and
+  the game in Development and Shipping, arm64 and x64.
+- `bash Tools/host-check/run.sh`: 184 cases, 0 failed.
+
+Not run: iOS and Android targets (the platforms are not installed), a
+packaged game, a device, or any live Ravensight service. A C++ getter cannot
+throw in an Unreal build (exceptions are off), so the "throwing getter" case
+is the unbound Blueprint delegate instead.
