@@ -14,6 +14,14 @@ All notable changes to this plugin are documented here.
   cursor. Inert without the switch; no keyboard, no network, no files, no
   events. Built and run in a sandboxed Mac Shipping build on Unreal Engine
   5.8.3.
+* `RavensightPlaytest` protocol 3 (`RSPT1 hello 3`): mouse look (a move by an
+  amount, as the viewport's `MouseX` and `MouseY` axes, so a game that captures
+  the mouse turns its camera without the system cursor moving), the mouse
+  wheel at a pixel, a virtual gamepad (buttons, sticks and triggers as
+  `FKeyEvent` and `FAnalogInputEvent`), and the names and places of tagged
+  actors for aiming. The request parser moved to the standard C++
+  `RavensightPlaytestPipe.h`, checked by `Tools/host-check/playtest-pipe.cpp`.
+  The module now depends on `ApplicationCore`.
 
 - Playtest pause hook. `URavensightPlaytestTimeSubsystem` starts only when the Ravensight playtest runner launches a Windows, macOS or Linux game with `RAVENSIGHT_PLAYTEST_CONTROL`, `RAVENSIGHT_PLAYTEST_TOKEN` and `RAVENSIGHT_PLAYTEST_RUN_ID`. It connects to the runner on 127.0.0.1, runs a mutual challenge and response keyed by the per launch secret (the secret is never sent, and nothing is obeyed before the runner proves it), and accepts `pause`, `resume`, `time_scale` (above 0, at most 1), `advance` and `state` through `SetGamePaused` and `SetGlobalTimeDilation`, or the game's own `OnPlaytestTimeScale`. A pause resumes by itself after its timeout (30 seconds by default) and at once when the runner goes away. Off in the editor, every player's build, mobile and consoles, and with `bEnabled = false`. The protocol is `Private/RavensightPlaytestCore.h`, standard C++ checked by the host check against the shared vectors. The module now also depends on `Sockets` and `Networking`. Sends nothing to Ravensight.
 - A pause that times out, or a runner that goes away, now always ends the pause, even when `OnPlaytestTimeScale` refuses the running scale. The `auto_resumed` notice says `handler_refused`, and the next pause asks the handler again. The hello's `pause_mode`, `unscaled_time` and `capabilities` come from `RavensightPlaytest::HelloMode`, checked against the shared vectors.

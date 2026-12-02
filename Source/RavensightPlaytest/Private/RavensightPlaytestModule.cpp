@@ -1,26 +1,42 @@
 // Copyright 2026 Reality Software Entertainment. MIT licensed.
 
-// Local playtest frames for the ravensight-playtest CLI.
+// Local playtest frames and input for the ravensight-playtest CLI.
 //
 // When the CLI starts a packaged game for a local playtest it passes an open
-// pipe as a file descriptor and -RavensightPlaytestFd=<fd>. Two requests:
+// pipe as a file descriptor and -RavensightPlaytestFd=<fd>. The requests (the
+// parser is RavensightPlaytestPipe.h):
 //
-//   "frame <seq>\n" asks for the game's own rendered viewport (Slate UI
+//   "frame <seq>" asks for the game's own rendered viewport (Slate UI
 //   included) as a PNG, answered with
 //   "RSPT1 frame <seq> <width> <height> <bytes>\n" and <bytes> of PNG.
 //
-//   "pointer <seq> <move|down|up> <left|right|middle> <x> <y>\n" moves or
+//   "pointer <seq> <move|down|up> <left|right|middle> <x> <y>" moves or
 //   presses the mouse at a pixel of that frame, through Slate, as the game's
-//   own mouse input. It never moves the system cursor and never reaches
-//   another window or application. Answered with "RSPT1 ok <seq>\n".
+//   own mouse input.
 //
-// Either can be answered with "RSPT1 error <seq> <reason>\n". That is all it
-// does: no keyboard, no console commands, nothing over the network, no file
-// and no analytics.
-// Without the switch, or when the descriptor is not an open pipe or socket,
-// it does nothing at all. Only the process that launched the game holds the
-// other end of the pipe, so nothing else on the machine can ask for a frame.
-// The pipe is inherited, so this also works in a sandboxed Mac Shipping build.
+//   Version 3:
+//   "look <seq> <dx> <dy>" moves the mouse by an amount, as a captured mouse
+//   does: the viewport's MouseX and MouseY axes, so mouse look turns the
+//   camera even when the game hides and captures the pointer.
+//   "wheel <seq> <x> <y> <milli>" turns the wheel at a pixel of the frame.
+//   "pad <seq> <buttons> <lx> <ly> <rx> <ry>" sets a virtual gamepad's whole
+//   state: buttons pressed and released, sticks and triggers as the game's
+//   own FKeyEvent and FAnalogInputEvent.
+//   "names <seq>" lists the tags of the game's tagged actors, and
+//   "locate <seq> <name>" says where the actor with that tag is and where the
+//   camera is and faces, in the pause hook's units (metres, Y up), so the CLI
+//   can turn the view onto it with mouse moves it measures.
+//
+// Answers: "RSPT1 ok <seq>", "RSPT1 names <seq> <count> <name>...",
+// "RSPT1 at <seq> <tx> <ty> <tz> <cx> <cy> <cz> <fx> <fy> <fz>" or
+// "RSPT1 error <seq> <reason>". That is all it does: no keyboard, no console
+// commands, nothing over the network, no file and no analytics.
+// None of it ever moves the system cursor or reaches another window or
+// application. Without the switch, or when the descriptor is not an open pipe
+// or socket, it does nothing at all. Only the process that launched the game
+// holds the other end of the pipe, so nothing else on the machine can ask for
+// a frame or send input. The pipe is inherited, so this also works in a
+// sandboxed Mac Shipping build.
 
 #include "CoreMinimal.h"
 #include "Modules/ModuleManager.h"
@@ -39,6 +55,15 @@
 #include "Slate/SceneViewport.h"
 #include "Widgets/SWindow.h"
 #include "InputCoreTypes.h"
+#include "InputKeyEventArgs.h"
+#include "GenericPlatform/GenericPlatformInputDeviceMapper.h"
+#include "GameFramework/PlayerController.h"
+#include "Camera/PlayerCameraManager.h"
+#include "EngineUtils.h"
+#include "Engine/World.h"
+#include "Engine/Engine.h"
+#include "Misc/App.h"
+#include "Widgets/SViewport.h"
 #include <atomic>
 
 #if PLATFORM_MAC || PLATFORM_LINUX
@@ -53,67 +78,15 @@
 
 #if RAVENSIGHT_PLAYTEST_PIPES
 
-namespace RavensightPlaytest
+#include "RavensightPlaytestPipe.h"
+
+namespace RavensightPlaytestLocal
 {
-	// The longest request: "pointer", a sequence, an action, a button and two coordinates.
-	static constexpr int32 MaxLine = 64;
+	using RavensightPlaytestPipe::EKind;
+	using RavensightPlaytestPipe::FRequest;
+	using RavensightPlaytestPipe::MaxLine;
+	using RavensightPlaytestPipe::ParseRequest;
 
-	enum class EKind : uint8 { Frame, Move, Down, Up };
-
-	struct FRequest
-	{
-		EKind Kind = EKind::Frame;
-		int32 Seq = 0;
-		int32 Button = 0; // 0 left, 1 right, 2 middle
-		int32 X = 0;
-		int32 Y = 0;
-	};
-
-	// A whole number of at most nine digits, or -1.
-	static int32 ParseNumber(const char* Text)
-	{
-		if (!Text || !*Text) return -1;
-		int64 Value = 0;
-		int32 Digits = 0;
-		for (; *Text; ++Text)
-		{
-			if (*Text < '0' || *Text > '9' || ++Digits > 9) return -1;
-			Value = Value * 10 + (*Text - '0');
-		}
-		return (int32)Value;
-	}
-
-	// "frame <seq>" or "pointer <seq> <move|down|up> <left|right|middle> <x> <y>".
-	static bool ParseRequest(char* Line, FRequest& Out)
-	{
-		char* Parts[7] = {};
-		int32 Count = 0;
-		for (char* Cursor = Line; *Cursor && Count < 7;)
-		{
-			Parts[Count++] = Cursor;
-			while (*Cursor && *Cursor != ' ') ++Cursor;
-			if (*Cursor) *Cursor++ = 0;
-		}
-		if (Count == 2 && FCStringAnsi::Strcmp(Parts[0], "frame") == 0)
-		{
-			Out.Kind = EKind::Frame;
-			Out.Seq = ParseNumber(Parts[1]);
-			return Out.Seq >= 0;
-		}
-		if (Count != 6 || FCStringAnsi::Strcmp(Parts[0], "pointer") != 0) return false;
-		Out.Seq = ParseNumber(Parts[1]);
-		if (FCStringAnsi::Strcmp(Parts[2], "move") == 0) Out.Kind = EKind::Move;
-		else if (FCStringAnsi::Strcmp(Parts[2], "down") == 0) Out.Kind = EKind::Down;
-		else if (FCStringAnsi::Strcmp(Parts[2], "up") == 0) Out.Kind = EKind::Up;
-		else return false;
-		if (FCStringAnsi::Strcmp(Parts[3], "left") == 0) Out.Button = 0;
-		else if (FCStringAnsi::Strcmp(Parts[3], "right") == 0) Out.Button = 1;
-		else if (FCStringAnsi::Strcmp(Parts[3], "middle") == 0) Out.Button = 2;
-		else return false;
-		Out.X = ParseNumber(Parts[4]);
-		Out.Y = ParseNumber(Parts[5]);
-		return Out.Seq >= 0 && Out.X >= 0 && Out.Y >= 0;
-	}
 	// A frame that is not rendered within this long is answered with an error,
 	// so a minimised or hidden window never hangs the CLI.
 	static constexpr double CaptureTimeoutSeconds = 3.0;
@@ -239,12 +212,13 @@ public:
 		{
 			return; // Only a pipe or socket the launcher handed over, never a file.
 		}
-		Pipe = MakeShared<RavensightPlaytest::FPipe, ESPMode::ThreadSafe>(Fd);
-		Reader = MakeUnique<RavensightPlaytest::FReader>(Fd, Requests);
+		Pipe = MakeShared<RavensightPlaytestLocal::FPipe, ESPMode::ThreadSafe>(Fd);
+		Reader = MakeUnique<RavensightPlaytestLocal::FReader>(Fd, Requests);
 		ReaderThread.Reset(FRunnableThread::Create(Reader.Get(), TEXT("RavensightPlaytestFrames"), 64 * 1024, TPri_BelowNormal));
 		TickHandle = FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateRaw(this, &FRavensightPlaytestModule::Tick), 0.0f);
-		// Version 2 adds pointer requests.
-		Pipe->WriteLine(TEXT("RSPT1 hello 2"));
+		// Version 2 adds pointer requests; version 3 mouse look, the wheel, a
+		// virtual gamepad and named actors.
+		Pipe->WriteLine(TEXT("RSPT1 hello 3"));
 	}
 
 	virtual void ShutdownModule() override
@@ -255,6 +229,7 @@ public:
 			TickHandle.Reset();
 		}
 		Unbind();
+		ReleasePad();
 		if (ReaderThread)
 		{
 			ReaderThread->Kill(true); // Stop() and join; the reader polls every 200 ms.
@@ -268,7 +243,7 @@ private:
 	{
 		if (InFlight >= 0)
 		{
-			if (FPlatformTime::Seconds() - RequestedAt > RavensightPlaytest::CaptureTimeoutSeconds)
+			if (FPlatformTime::Seconds() - RequestedAt > RavensightPlaytestLocal::CaptureTimeoutSeconds)
 			{
 				Unbind();
 				FScreenshotRequest::Reset();
@@ -278,16 +253,30 @@ private:
 			return true;
 		}
 		// One request per tick, so a press and its release land in different frames.
-		RavensightPlaytest::FRequest Request;
+		RavensightPlaytestLocal::FRequest Request;
 		if (!Requests.Dequeue(Request))
 		{
 			return true;
 		}
-		if (Request.Kind != RavensightPlaytest::EKind::Frame)
+		switch (Request.Kind)
 		{
-			const TCHAR* Error = InjectPointer(Request);
+		case RavensightPlaytestLocal::EKind::Frame:
+			break;
+		case RavensightPlaytestLocal::EKind::Names:
+			Pipe->WriteLine(Names(Request.Seq));
+			return true;
+		case RavensightPlaytestLocal::EKind::Locate:
+			Pipe->WriteLine(Locate(Request));
+			return true;
+		default:
+		{
+			const TCHAR* Error = Request.Kind == RavensightPlaytestLocal::EKind::Look ? InjectLook(Request)
+				: Request.Kind == RavensightPlaytestLocal::EKind::Wheel ? InjectWheel(Request)
+				: Request.Kind == RavensightPlaytestLocal::EKind::Pad ? InjectPad(Request)
+				: InjectPointer(Request);
 			Pipe->WriteLine(Error ? FString::Printf(TEXT("RSPT1 error %d %s"), Request.Seq, Error) : FString::Printf(TEXT("RSPT1 ok %d"), Request.Seq));
 			return true;
+		}
 		}
 		const int32 Seq = Request.Seq;
 		InFlight = Seq;
@@ -313,7 +302,7 @@ private:
 		}
 		// Encode and send off the game thread; the pipe write lock keeps
 		// header and bytes together.
-		TSharedPtr<RavensightPlaytest::FPipe, ESPMode::ThreadSafe> Out = Pipe;
+		TSharedPtr<RavensightPlaytestLocal::FPipe, ESPMode::ThreadSafe> Out = Pipe;
 		Async(EAsyncExecution::ThreadPool, [Out, Seq, Width, Height, Pixels = TArray<FColor>(Colors)]()
 		{
 			TArray64<uint8> Png;
@@ -333,7 +322,7 @@ private:
 	}
 
 	// The mouse, as the game's own Slate input at a pixel of the frame. Null on success.
-	const TCHAR* InjectPointer(const RavensightPlaytest::FRequest& Request)
+	const TCHAR* InjectPointer(const RavensightPlaytestLocal::FRequest& Request)
 	{
 		if (!FSlateApplication::IsInitialized() || !GEngine || !GEngine->GameViewport)
 		{
@@ -358,23 +347,23 @@ private:
 		const FKey Button = Request.Button == 1 ? EKeys::RightMouseButton : Request.Button == 2 ? EKeys::MiddleMouseButton : EKeys::LeftMouseButton;
 		FSlateApplication& Slate = FSlateApplication::Get();
 		TSet<FKey> Pressed = Slate.GetPressedMouseButtons();
-		if (Request.Kind == RavensightPlaytest::EKind::Down)
+		if (Request.Kind == RavensightPlaytestLocal::EKind::Down)
 		{
 			Pressed.Add(Button);
 		}
-		else if (Request.Kind == RavensightPlaytest::EKind::Up)
+		else if (Request.Kind == RavensightPlaytestLocal::EKind::Up)
 		{
 			Pressed.Remove(Button);
 		}
 		const FPointerEvent Event(Slate.GetUserIndexForMouse(), FSlateApplicationBase::CursorPointerIndex, Screen, LastPointer.IsSet() ? LastPointer.GetValue() : Screen,
-			Pressed, Request.Kind == RavensightPlaytest::EKind::Move ? EKeys::Invalid : Button, 0.0f, FModifierKeysState());
+			Pressed, Request.Kind == RavensightPlaytestLocal::EKind::Move ? EKeys::Invalid : Button, 0.0f, FModifierKeysState());
 		LastPointer = Screen;
 		switch (Request.Kind)
 		{
-		case RavensightPlaytest::EKind::Move:
+		case RavensightPlaytestLocal::EKind::Move:
 			Slate.ProcessMouseMoveEvent(Event);
 			break;
-		case RavensightPlaytest::EKind::Down:
+		case RavensightPlaytestLocal::EKind::Down:
 			Slate.ProcessMouseButtonDownEvent(Window->GetNativeWindow(), Event);
 			break;
 		default:
@@ -382,6 +371,253 @@ private:
 			break;
 		}
 		return nullptr;
+	}
+
+	/** The game's viewport, its client and its Slate window, or why not. */
+	const TCHAR* GameViewport(UGameViewportClient*& Client, FSceneViewport*& Viewport) const
+	{
+		if (!FSlateApplication::IsInitialized() || !GEngine || !GEngine->GameViewport)
+		{
+			return TEXT("no_viewport");
+		}
+		Client = GEngine->GameViewport;
+		Viewport = Client->GetGameViewport();
+		return Viewport ? nullptr : TEXT("no_viewport");
+	}
+
+	/** A pixel of the frame as a point on the screen Slate measures, or why not. */
+	const TCHAR* ScreenOf(FSceneViewport* Viewport, int32 X, int32 Y, FVector2D& Screen) const
+	{
+		const FIntPoint Size = Viewport->GetSizeXY();
+		if (Size.X <= 0 || Size.Y <= 0 || X >= Size.X || Y >= Size.Y)
+		{
+			return TEXT("outside_viewport");
+		}
+		const FGeometry& Geometry = Viewport->GetCachedGeometry();
+		const FVector2D LocalSize = FVector2D(Geometry.GetLocalSize());
+		const FVector2D Local((X + 0.5) * LocalSize.X / Size.X, (Y + 0.5) * LocalSize.Y / Size.Y);
+		Screen = FVector2D(Geometry.LocalToAbsolute(Local));
+		return nullptr;
+	}
+
+	/**
+	 * A mouse moved by an amount, as a captured mouse reports it. A game that
+	 * captures and hides the pointer reads the viewport's MouseX and MouseY
+	 * axes, which FSceneViewport builds from Slate's cursor deltas only while
+	 * it holds the capture, and keeps the system cursor in place by warping
+	 * it. The same axes are handed to the viewport client here, with the
+	 * vertical sign the viewport uses, so the camera turns as it would for a
+	 * player's mouse while the system cursor never moves and no capture is
+	 * taken from the person at the computer.
+	 */
+	const TCHAR* InjectLook(const RavensightPlaytestLocal::FRequest& Request)
+	{
+		UGameViewportClient* Client = nullptr;
+		FSceneViewport* Viewport = nullptr;
+		if (const TCHAR* Error = GameViewport(Client, Viewport)) return Error;
+		const FInputDeviceId Device = IPlatformInputDeviceMapper::Get().GetDefaultInputDevice();
+		const float DeltaTime = FApp::GetDeltaTime();
+		if (Request.X != 0)
+		{
+			Client->InputAxis(FInputKeyEventArgs(Viewport, Device, EKeys::MouseX, static_cast<float>(Request.X), DeltaTime, 1, 0));
+		}
+		if (Request.Y != 0)
+		{
+			Client->InputAxis(FInputKeyEventArgs(Viewport, Device, EKeys::MouseY, static_cast<float>(-Request.Y), DeltaTime, 1, 0));
+		}
+		return nullptr;
+	}
+
+	/** The mouse wheel at a pixel of the frame, through Slate like a click. */
+	const TCHAR* InjectWheel(const RavensightPlaytestLocal::FRequest& Request)
+	{
+		UGameViewportClient* Client = nullptr;
+		FSceneViewport* Viewport = nullptr;
+		if (const TCHAR* Error = GameViewport(Client, Viewport)) return Error;
+		FVector2D Screen;
+		if (const TCHAR* Error = ScreenOf(Viewport, Request.X, Request.Y, Screen)) return Error;
+		FSlateApplication& Slate = FSlateApplication::Get();
+		const FPointerEvent Move(Slate.GetUserIndexForMouse(), FSlateApplicationBase::CursorPointerIndex, Screen, LastPointer.IsSet() ? LastPointer.GetValue() : Screen,
+			Slate.GetPressedMouseButtons(), EKeys::Invalid, 0.0f, FModifierKeysState());
+		LastPointer = Screen;
+		Slate.ProcessMouseMoveEvent(Move);
+		const FPointerEvent Wheel(Slate.GetUserIndexForMouse(), FSlateApplicationBase::CursorPointerIndex, Screen, Screen,
+			Slate.GetPressedMouseButtons(), EKeys::Invalid, static_cast<float>(Request.Wheel) / 1000.0f, FModifierKeysState());
+		Slate.ProcessMouseWheelOrGestureEvent(Wheel, nullptr);
+		return nullptr;
+	}
+
+	/** The standard gamepad's buttons, in RavensightPlaytestPipe's bit order. Home has no Unreal key. */
+	static const FKey* PadKey(int32 Bit)
+	{
+		static const FKey* Keys[RavensightPlaytestPipe::PadButtonCount] = {
+			&EKeys::Gamepad_FaceButton_Bottom, &EKeys::Gamepad_FaceButton_Right, &EKeys::Gamepad_FaceButton_Left, &EKeys::Gamepad_FaceButton_Top,
+			&EKeys::Gamepad_LeftShoulder, &EKeys::Gamepad_RightShoulder, &EKeys::Gamepad_LeftTrigger, &EKeys::Gamepad_RightTrigger,
+			&EKeys::Gamepad_Special_Left, &EKeys::Gamepad_Special_Right, &EKeys::Gamepad_LeftThumbstick, &EKeys::Gamepad_RightThumbstick,
+			&EKeys::Gamepad_DPad_Up, &EKeys::Gamepad_DPad_Down, &EKeys::Gamepad_DPad_Left, &EKeys::Gamepad_DPad_Right, nullptr };
+		return Bit >= 0 && Bit < RavensightPlaytestPipe::PadButtonCount ? Keys[Bit] : nullptr;
+	}
+
+	/**
+	 * One gamepad key or axis as the game's own input. Through Slate when the
+	 * game viewport holds the first player's focus, as a controller's events
+	 * arrive; otherwise (the game's window is not the active one) straight to
+	 * the viewport client, which is where Slate would have handed it.
+	 */
+	void SendPad(UGameViewportClient* Client, FSceneViewport* Viewport, const FKey& Key, bool bAxis, bool bDown, float Value)
+	{
+		FSlateApplication& Slate = FSlateApplication::Get();
+		const FInputDeviceId Device = IPlatformInputDeviceMapper::Get().GetDefaultInputDevice();
+		TSharedPtr<SViewport> Widget = Client->GetGameViewportWidget();
+		const bool bFocused = Widget.IsValid() && (Widget->HasUserFocus(0).IsSet() || Widget->HasUserFocusedDescendants(0));
+		if (bFocused)
+		{
+			if (bAxis)
+			{
+				Slate.ProcessAnalogInputEvent(FAnalogInputEvent(Key, FModifierKeysState(), Device, false, 0, 0, Value, 0));
+			}
+			else if (bDown)
+			{
+				Slate.ProcessKeyDownEvent(FKeyEvent(Key, FModifierKeysState(), Device, false, 0, 0, 0));
+			}
+			else
+			{
+				Slate.ProcessKeyUpEvent(FKeyEvent(Key, FModifierKeysState(), Device, false, 0, 0, 0));
+			}
+			return;
+		}
+		if (bAxis)
+		{
+			Client->InputAxis(FInputKeyEventArgs(Viewport, Device, Key, Value, FApp::GetDeltaTime(), 1, 0));
+		}
+		else
+		{
+			Client->InputKey(FInputKeyEventArgs(Viewport, Device, Key, bDown ? IE_Pressed : IE_Released, 0));
+		}
+	}
+
+	/** The virtual gamepad's new state: what changed is pressed, released or moved. */
+	const TCHAR* InjectPad(const RavensightPlaytestLocal::FRequest& Request)
+	{
+		UGameViewportClient* Client = nullptr;
+		FSceneViewport* Viewport = nullptr;
+		if (const TCHAR* Error = GameViewport(Client, Viewport)) return Error;
+		if (Request.Buttons & (1u << 16))
+		{
+			return TEXT("no_home_button");
+		}
+		ApplyPad(Client, Viewport, Request.Buttons, Request.Axes);
+		return nullptr;
+	}
+
+	void ApplyPad(UGameViewportClient* Client, FSceneViewport* Viewport, uint32 Buttons, const int32 Axes[4])
+	{
+		for (int32 Bit = 0; Bit < RavensightPlaytestPipe::PadButtonCount; ++Bit)
+		{
+			const FKey* Key = PadKey(Bit);
+			const bool bNow = (Buttons & (1u << Bit)) != 0;
+			const bool bWas = (PadButtons & (1u << Bit)) != 0;
+			if (!Key || bNow == bWas) continue;
+			SendPad(Client, Viewport, *Key, false, bNow, 1.0f);
+			// A trigger is a button and an axis on every controller Unreal reads.
+			if (Bit == 6) SendPad(Client, Viewport, EKeys::Gamepad_LeftTriggerAxis, true, false, bNow ? 1.0f : 0.0f);
+			if (Bit == 7) SendPad(Client, Viewport, EKeys::Gamepad_RightTriggerAxis, true, false, bNow ? 1.0f : 0.0f);
+		}
+		static const FKey* AxisKeys[4] = { &EKeys::Gamepad_LeftX, &EKeys::Gamepad_LeftY, &EKeys::Gamepad_RightX, &EKeys::Gamepad_RightY };
+		for (int32 Index = 0; Index < 4; ++Index)
+		{
+			if (Axes[Index] == PadAxes[Index]) continue;
+			SendPad(Client, Viewport, *AxisKeys[Index], true, false, static_cast<float>(Axes[Index]) / RavensightPlaytestPipe::MaxAxis);
+			PadAxes[Index] = Axes[Index];
+		}
+		PadButtons = Buttons;
+	}
+
+	/** Lets go of everything the virtual gamepad holds, so nothing stays pressed after the CLI goes. */
+	void ReleasePad()
+	{
+		if (PadButtons == 0 && !PadAxes[0] && !PadAxes[1] && !PadAxes[2] && !PadAxes[3]) return;
+		UGameViewportClient* Client = nullptr;
+		FSceneViewport* Viewport = nullptr;
+		if (GameViewport(Client, Viewport)) return;
+		const int32 Zero[4] = {0, 0, 0, 0};
+		ApplyPad(Client, Viewport, 0, Zero);
+	}
+
+	/** The game world the first player sees, or null. */
+	static UWorld* GameWorld()
+	{
+		return GEngine && GEngine->GameViewport ? GEngine->GameViewport->GetWorld() : nullptr;
+	}
+
+	/** A tag the CLI can send back: 1 to 32 of A-Z a-z 0-9 _ . - */
+	static bool UsableName(const FString& Name)
+	{
+		const FTCHARToUTF8 Utf8(*Name);
+		return Utf8.Length() <= RavensightPlaytestPipe::MaxName && RavensightPlaytestPipe::ValidName(Utf8.Get());
+	}
+
+	/** The first usable tag of each tagged actor the game placed, at most 24: the names a persona can aim at. */
+	FString Names(int32 Seq) const
+	{
+		UWorld* World = GameWorld();
+		if (!World)
+		{
+			return FString::Printf(TEXT("RSPT1 error %d no_world"), Seq);
+		}
+		TArray<FString> Found;
+		for (TActorIterator<AActor> It(World); It && Found.Num() < 24; ++It)
+		{
+			if (!IsValid(*It) || It->IsHidden()) continue;
+			for (const FName& Tag : It->Tags)
+			{
+				const FString Name = Tag.ToString();
+				if (UsableName(Name) && !Found.Contains(Name))
+				{
+					Found.Add(Name);
+					break;
+				}
+			}
+		}
+		return FString::Printf(TEXT("RSPT1 names %d %d%s%s"), Seq, Found.Num(), Found.Num() ? TEXT(" ") : TEXT(""), *FString::Join(Found, TEXT(" ")));
+	}
+
+	/** Where the tagged actor is and where the first player's camera is and faces, in metres with Y up. */
+	FString Locate(const RavensightPlaytestLocal::FRequest& Request) const
+	{
+		UWorld* World = GameWorld();
+		APlayerController* Controller = World ? World->GetFirstPlayerController() : nullptr;
+		APlayerCameraManager* Camera = Controller ? Controller->PlayerCameraManager.Get() : nullptr;
+		if (!Camera)
+		{
+			return FString::Printf(TEXT("RSPT1 error %d no_camera"), Request.Seq);
+		}
+		const FName Wanted(UTF8_TO_TCHAR(Request.Name));
+		AActor* Target = nullptr;
+		for (TActorIterator<AActor> It(World); It && !Target; ++It)
+		{
+			if (!IsValid(*It) || It->IsHidden()) continue;
+			for (const FName& Tag : It->Tags)
+			{
+				if (Tag.IsEqual(Wanted, ENameCase::IgnoreCase))
+				{
+					Target = *It;
+					break;
+				}
+			}
+		}
+		if (!Target)
+		{
+			return FString::Printf(TEXT("RSPT1 error %d not_found"), Request.Seq);
+		}
+		const FVector At = Target->GetComponentsBoundingBox(true).IsValid ? Target->GetComponentsBoundingBox(true).GetCenter() : Target->GetActorLocation();
+		const FVector From = Camera->GetCameraLocation();
+		const FVector Facing = Camera->GetCameraRotation().Vector();
+		double T[3], C[3], F[3];
+		RavensightPlaytestPipe::ToRunner(At.X, At.Y, At.Z, false, T);
+		RavensightPlaytestPipe::ToRunner(From.X, From.Y, From.Z, false, C);
+		RavensightPlaytestPipe::ToRunner(Facing.X, Facing.Y, Facing.Z, true, F);
+		return FString::Printf(TEXT("RSPT1 at %d %.3f %.3f %.3f %.3f %.3f %.3f %.4f %.4f %.4f"), Request.Seq, T[0], T[1], T[2], C[0], C[1], C[2], F[0], F[1], F[2]);
 	}
 
 	void Unbind()
@@ -393,11 +629,13 @@ private:
 		}
 	}
 
-	TSharedPtr<RavensightPlaytest::FPipe, ESPMode::ThreadSafe> Pipe;
-	TUniquePtr<RavensightPlaytest::FReader> Reader;
+	TSharedPtr<RavensightPlaytestLocal::FPipe, ESPMode::ThreadSafe> Pipe;
+	TUniquePtr<RavensightPlaytestLocal::FReader> Reader;
 	TUniquePtr<FRunnableThread> ReaderThread;
-	TQueue<RavensightPlaytest::FRequest, EQueueMode::Mpsc> Requests;
+	TQueue<RavensightPlaytestLocal::FRequest, EQueueMode::Mpsc> Requests;
 	TOptional<FVector2D> LastPointer;
+	uint32 PadButtons = 0;
+	int32 PadAxes[4] = {0, 0, 0, 0};
 	FTSTicker::FDelegateHandle TickHandle;
 	FDelegateHandle CaptureHandle;
 	int32 InFlight = -1;

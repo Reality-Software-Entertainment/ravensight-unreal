@@ -20,6 +20,7 @@ public class RavensightPlaytest : ModuleRules
 				"Engine",
 				"InputCore",
 				"Slate",
+				"ApplicationCore",
 				"SlateCore",
 			}
 		);

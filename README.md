@@ -844,10 +844,26 @@ YourGame.app`). The CLI starts the game with an open pipe and
 * a frame: the game's rendered viewport, Slate and UMG included, as a PNG;
 * the mouse: move, press or release a button at a pixel of that frame, as the
   game's own Slate input. The system cursor is never moved and no other
-  window or application is touched.
+  window or application is touched;
+* mouse look: the mouse moved by an amount, handed to the game viewport as
+  its `MouseX` and `MouseY` axes, which is what a captured mouse gives a game.
+  First person views and orbit cameras turn, through Enhanced Input
+  (`Mouse XY 2D-Axis`) or the older axis reads, without taking the capture or
+  warping your cursor;
+* the mouse wheel at a pixel of the frame, through Slate;
+* a virtual gamepad: buttons, sticks and triggers as the game's own
+  `FKeyEvent` and `FAnalogInputEvent` (through Slate while the game viewport
+  has the first player's focus, otherwise straight to the viewport, which is
+  where Slate hands them). Everything it holds is let go when the module
+  shuts down;
+* named things: the first tag of each tagged actor, and where one of them is
+  and where the camera is and faces (in the pause hook's units, metres with Y
+  up), so the CLI can turn the view onto it with mouse moves it measures. Tag
+  an actor to make it aimable.
 
 The keyboard comes from the CLI through the operating system, to the game's
-process only.
+process only. The request parser is `Private/RavensightPlaytestPipe.h`
+(standard C++), which `Tools/host-check/run.sh` checks.
 
 * Inert without the switch, and when the descriptor is not a pipe or socket.
 * No keyboard, no console commands, nothing over the network, no open port,
