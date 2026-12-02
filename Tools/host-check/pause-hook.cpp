@@ -80,12 +80,19 @@ int main(int Argc, char** Argv)
 	}
 	for (const Json& S : V.Get("sessions")->A)
 	{
-		TimeCore Core;
+		// "handler": true runs with a recording game handler that accepts
+		// until a handler_refuses step says otherwise.
+		bool Refuses = false;
+		std::optional<double> LastAsked;
+		const Json* Hooked = S.Get("handler");
+		TimeCore Core = (Hooked && Hooked->B) ? TimeCore(1.0, [&Refuses, &LastAsked](double Scale) { LastAsked = Scale; return !Refuses; }) : TimeCore();
 		std::vector<Json> Held;
 		for (const Json& Step : S.Get("steps")->A)
 		{
 			const std::string Label = S.Get("name")->S + ": " + WriteJson(Step);
-			if (Step.Has("frame"))
+			if (Step.Has("handler_refuses")) Refuses = Step.Get("handler_refuses")->B;
+			else if (Step.Has("expect_handler_scale")) Check(LastAsked && std::fabs(*LastAsked - Step.Get("expect_handler_scale")->N) < 1e-9, Label);
+			else if (Step.Has("frame"))
 			{
 				const Json* F = Step.Get("frame");
 				Core.Frame(F->Get("real_ms")->N, F->Has("scaled_ms") ? F->Get("scaled_ms")->N : -1.0);
@@ -95,6 +102,7 @@ int main(int Argc, char** Argv)
 			{
 				auto A = Core.Handle(*Step.Get("request"));
 				if (Step.Get("expect")->K == Json::Kind::String) Check(!A, Label);
+				else if (Step.Get("expect")->Has("error")) Check(A && A->Has("error") && Same(*A->Get("error")->Get("code"), *Step.Get("expect")->Get("error")), Label);
 				else { Check(A && A->Has("result"), Label); if (A && A->Has("result")) Subset(*A->Get("result"), *Step.Get("expect")->Get("result"), Label); }
 			}
 			else if (Step.Has("expect_state")) Subset(Core.State(), *Step.Get("expect_state"), Label);
@@ -120,6 +128,28 @@ int main(int Argc, char** Argv)
 		}
 	}
 
+	// The hello's mode: the engine clock rows (Unreal always has one).
+	{
+		int Rows = 0;
+		for (const Json& C : V.Get("hello_modes")->Get("cases")->A)
+		{
+			if (!C.Get("engine_clock")->B) continue;
+			++Rows;
+			HelloModeInfo M = HelloMode(true, C.Get("handler")->B, C.Get("unscaled_time_stops")->B);
+			const Json* E = C.Get("expect");
+			Json Caps = Json::Arr();
+			for (const std::string& Cap : M.Capabilities) Caps.A.push_back(Json::Str(Cap));
+			Check(M.PauseMode == E->Get("pause_mode")->S && M.UnscaledTime == E->Get("unscaled_time")->S && WriteJson(Caps) == WriteJson(*E->Get("capabilities")), "hello mode " + C.Get("name")->S);
+		}
+		Check(Rows == 3, "three engine clock hello rows");
+		// Every row through the pure function, so the "none" rule is held too.
+		for (const Json& C : V.Get("hello_modes")->Get("cases")->A)
+		{
+			HelloModeInfo M = HelloMode(C.Get("engine_clock")->B, C.Get("handler")->B, C.Get("unscaled_time_stops")->B);
+			Check(M.PauseMode == C.Get("expect")->Get("pause_mode")->S && M.UnscaledTime == C.Get("expect")->Get("unscaled_time")->S && M.Capabilities.size() == C.Get("expect")->Get("capabilities")->A.size(), "hello mode (any clock) " + C.Get("name")->S);
+		}
+	}
+
 	// Handshake vectors.
 	const Json* Hs = V.Get("handshake");
 	for (const Json& P : Hs->Get("proofs")->A)
@@ -142,7 +172,7 @@ int main(int Argc, char** Argv)
 		double Engine = 1.0;
 		auto Core = std::make_shared<TimeCore>(1.0, [&Engine](double S) { Engine = S; return true; });
 		Channel Ch(Nonce, "run_1", Gc, Core, [&Sent](const std::string& L) { Sent.push_back(L); });
-		Ch.SayHello("unreal", "test", "host", "engine", "keeps_running");
+		Ch.SayHello("unreal", "test", "host", HelloMode(true, false, false));
 		auto Hello = ParseJson(Sent.back().substr(0, Sent.back().size() - 1));
 		Check(Hello && !Hello->Get("params")->Has("nonce") && Sent.back().find(Nonce) == std::string::npos, "the hello never carries the nonce");
 		Ch.Receive(WriteJson(*G->Get("accept")->Get("answer")) + "\n");
@@ -156,13 +186,39 @@ int main(int Argc, char** Argv)
 		Ch.Receive("\xff\xfe\n");
 		Check(Ch.Closed && Engine == 1.0, "garbage after the handshake closes and resumes");
 	}
+	{
+		// A game handler that refuses the watchdog's resume, through the line
+		// protocol: the pause still ends and the runner hears handler_refused.
+		std::vector<std::string> Sent;
+		std::vector<double> Asked;
+		bool Refuse = false;
+		auto Core = std::make_shared<TimeCore>(1.0, [&](double S) { Asked.push_back(S); return !Refuse; });
+		Channel Ch(Nonce, "run_1", Gc, Core, [&Sent](const std::string& L) { Sent.push_back(L); });
+		Ch.SayHello("unreal", "test", "host", HelloMode(true, true, false));
+		Check(Sent.back().find("\"pause_mode\":\"callback\"") != std::string::npos, "a handler says callback");
+		Ch.Receive(WriteJson(*G->Get("accept")->Get("answer")) + "\n");
+		Ch.Receive("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"pause\",\"params\":{\"timeout_ms\":1000}}\n");
+		Ch.Tick(16);
+		Refuse = true;
+		for (int I = 0; I < 70; ++I) Ch.Tick(16);
+		auto Note = ParseJson(Sent.back().substr(0, Sent.back().size() - 1));
+		Check(Note && Note->Has("method") && Note->Get("method")->S == "auto_resumed" && Note->Get("params")->Get("handler_refused")->B, "the watchdog resumes and says the handler refused");
+		Check(Asked.size() == 2 && Asked[0] == 0.0 && Asked[1] == 1.0 && !Core->Paused && Core->EngineScale() == 1.0, "asked once, and the state runs again");
+		Refuse = false;
+		Ch.Receive("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"pause\"}\n");
+		Ch.Tick(16);
+		Check(Asked.size() == 3 && Asked[2] == 0.0 && Core->Paused, "the next pause asks the handler again");
+		Refuse = true;
+		Ch.Close();
+		Check(Asked.back() == 1.0 && !Core->Paused, "a lost runner resumes whatever the handler says");
+	}
 	Refused.push_back("{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{\"ok\":true,\"protocol\":1}}");
 	for (const std::string& Line : Refused)
 	{
 		double Engine = 1.0;
 		auto Core = std::make_shared<TimeCore>(1.0, [&Engine](double S) { Engine = S; return true; });
 		Channel Ch(Nonce, "run_1", Gc, Core, [](const std::string&) {});
-		Ch.SayHello("unreal", "test", "host", "engine", "keeps_running");
+		Ch.SayHello("unreal", "test", "host", HelloMode(true, false, false));
 		Ch.Receive(Line + "\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"pause\"}\n");
 		Ch.Tick(16, 16);
 		Check(Ch.Closed && !Ch.Authenticated && Engine == 1.0 && !Core->Paused, "refused live and nothing obeyed: " + Line.substr(0, 60));
@@ -173,6 +229,9 @@ int main(int Argc, char** Argv)
 		A["result"]["runner_challenge"] = Json::Str(Gc);
 		Check(VerifyRunnerAnswer(A, Nonce, Gc).empty(), "a replayed challenge is refused");
 		Check(NewChallenge() != NewChallenge() && IsHex64(NewChallenge()), "challenges are fresh 64 hex");
+		std::array<std::uint8_t, 32> Bytes{};
+		for (std::size_t I = 0; I < Bytes.size(); ++I) Bytes[I] = static_cast<std::uint8_t>(I * 8 + 7);
+		Check(ChallengeFromBytes(Bytes) == "070f171f272f373f474f575f676f777f878f979fa7afb7bfc7cfd7dfe7eff7ff", "the engine's bytes become lower case hex");
 		Json Bad = Json::Str(std::string(64, 'A'));
 		Check(!SameHex(&Bad, std::string(64, 'A')), "same_hex checks the shape first");
 	}

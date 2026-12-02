@@ -13,9 +13,16 @@
 #include "IPAddress.h"
 #include "Kismet/GameplayStatics.h"
 #include "Misc/EngineVersion.h"
+#include "Modules/ModuleManager.h"
 #include "RavensightPlaytestCore.h"
+#include "RavensightSubsystem.h"
 #include "Sockets.h"
 #include "SocketSubsystem.h"
+
+#if RAVENSIGHT_PLAYTEST_CRYPTO
+#include "IPlatformCrypto.h"
+#include "PlatformCryptoTypes.h"
+#endif
 
 bool URavensightPlaytestTimeSubsystem::bEnabled = true;
 bool URavensightPlaytestTimeSubsystem::bUnscaledTimeStops = false;
@@ -26,6 +33,24 @@ namespace
 std::string EnvVar(const char* Name)
 {
 	return std::string(TCHAR_TO_UTF8(*FPlatformMisc::GetEnvironmentVariable(UTF8_TO_TCHAR(Name))));
+}
+
+/**
+ * 32 bytes for the game challenge from the engine's cryptographic source: the
+ * PlatformCrypto plugin's FEncryptionContext::CreateRandomBytes, on Windows,
+ * macOS and Linux a cryptographic generator the engine seeds from the
+ * operating system. False when the engine has none; the hook then stays off.
+ */
+bool CryptoRandomBytes(std::array<std::uint8_t, 32>& Out)
+{
+#if RAVENSIGHT_PLAYTEST_CRYPTO
+	IPlatformCrypto* Crypto = FModuleManager::LoadModulePtr<IPlatformCrypto>(TEXT("PlatformCrypto"));
+	if (!Crypto) return false;
+	TUniquePtr<FEncryptionContext> Context = Crypto->CreateContext();
+	return Context.IsValid() && Context->CreateRandomBytes(TArrayView<uint8>(Out.data(), static_cast<int32>(Out.size()))) == EPlatformCryptoResult::Success;
+#else
+	return false;
+#endif
 }
 }
 
@@ -41,13 +66,19 @@ void URavensightPlaytestTimeSubsystem::Initialize(FSubsystemCollectionBase& Coll
 	int ParsedPort = 0;
 	std::string Nonce;
 	if (!RavensightPlaytest::ParseControl(EnvVar("RAVENSIGHT_PLAYTEST_CONTROL"), ParsedPort, Nonce)) return;
+	std::array<std::uint8_t, 32> ChallengeBytes{};
+	if (!CryptoRandomBytes(ChallengeBytes))
+	{
+		UE_LOG(LogRavensight, Warning, TEXT("Ravensight: the playtest pause hook is off, the engine gave no cryptographic random bytes."));
+		return;
+	}
 	Port = ParsedPort;
 	bCallback = OnPlaytestTimeScale.IsBound();
 	const UWorld* World = GetGameInstance() ? GetGameInstance()->GetWorld() : nullptr;
 	InitialDilation = World ? UGameplayStatics::GetGlobalTimeDilation(World) : 1.0f;
 	if (InitialDilation <= 0.0f) InitialDilation = 1.0f;
 	auto Core = std::make_shared<RavensightPlaytest::TimeCore>(InitialDilation, [this](double Scale) { return Apply(Scale); });
-	Channel = MakeShareable(new RavensightPlaytest::Channel(Nonce, EnvVar("RAVENSIGHT_PLAYTEST_RUN_ID"), RavensightPlaytest::NewChallenge(), Core,
+	Channel = MakeShareable(new RavensightPlaytest::Channel(Nonce, EnvVar("RAVENSIGHT_PLAYTEST_RUN_ID"), RavensightPlaytest::ChallengeFromBytes(ChallengeBytes), Core,
 		[this](const std::string& Line)
 		{
 			if (!Socket) return;
@@ -106,7 +137,7 @@ bool URavensightPlaytestTimeSubsystem::Pump()
 			const FString Version = Plugin.IsValid() ? Plugin->GetDescriptor().VersionName : FString(TEXT("unknown"));
 			Channel->SayHello("unreal", TCHAR_TO_UTF8(*Version),
 				std::string("Unreal ") + TCHAR_TO_UTF8(*FEngineVersion::Current().ToString(EVersionComponent::Patch)),
-				bCallback ? "callback" : "engine", bCallback && bUnscaledTimeStops ? "stops" : "keeps_running");
+				RavensightPlaytest::HelloMode(true, bCallback, bUnscaledTimeStops));
 			return !Channel->Closed;
 		}
 		if (State == SCS_ConnectionError || Now >= NextAttempt)

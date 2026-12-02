@@ -9,6 +9,7 @@
 
 #include "RavensightReportHash.h"
 
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -474,23 +475,24 @@ public:
 		}
 		else if (Paused && WatchdogAt >= 0 && RealNow >= WatchdogAt)
 		{
-			Move(false, Scale);
+			const bool Refused = ForceResume(Scale);
 			WatchdogAt = -1;
 			Json N = Json::Obj();
 			N["jsonrpc"] = Json::Str("2.0");
 			N["method"] = Json::Str("auto_resumed");
 			N["params"]["reason"] = Json::Str("timeout");
 			N["params"]["clock_ms"] = Json::Num(ClockMs);
+			N["params"]["handler_refused"] = Json::Boolean(Refused);
 			Out.push_back(N);
 		}
 	}
 
-	/** The runner is gone: the game's own clock comes back. */
+	/** The runner is gone: the game's own clock comes back, whatever the handler answers. */
 	void DisconnectRunner()
 	{
 		Adv.reset();
 		WatchdogAt = -1;
-		if (!Move(false, Initial)) { Paused = false; Scale = Initial; }
+		ForceResume(Initial);
 	}
 
 private:
@@ -528,6 +530,18 @@ private:
 		return true;
 	}
 	void Arm(long long T) { TimeoutMs = T; WatchdogAt = RealNow + double(T); }
+	/**
+	 * Ends a pause whatever the game answers (contract section 4, rules 1 and
+	 * 2): the handler is asked once, and the state runs at NewScale even when
+	 * it refuses. True when it refused.
+	 */
+	bool ForceResume(double NewScale)
+	{
+		const bool Refused = !Move(false, NewScale);
+		Paused = false;
+		Scale = NewScale;
+		return Refused;
+	}
 	bool Move(bool NewPaused, double NewScale)
 	{
 		double Target = NewPaused ? 0.0 : NewScale;
@@ -553,6 +567,28 @@ private:
 	}
 };
 
+// --- The hello's mode ----------------------------------------------------------------
+
+/** The hello's pause_mode, unscaled_time and capabilities (the vectors' hello_modes). */
+struct HelloModeInfo {
+	std::string PauseMode;
+	std::string UnscaledTime;
+	std::vector<std::string> Capabilities;
+};
+
+/**
+ * Unreal always has an engine clock; the argument keeps the rule whole: "none"
+ * (no engine clock, no handler) says unknown and lists nothing, whatever the
+ * game declared.
+ */
+inline HelloModeInfo HelloMode(bool EngineClock, bool Hooked, bool UnscaledTimeStops)
+{
+	const std::vector<std::string> All = {"pause", "resume", "time_scale", "advance", "state"};
+	if (Hooked) return {"callback", UnscaledTimeStops ? "stops" : "keeps_running", All};
+	if (EngineClock) return {"engine", "keeps_running", All};
+	return {"none", "unknown", {}};
+}
+
 // --- The game's end of the line protocol (no sockets) ------------------------------
 
 /**
@@ -571,7 +607,7 @@ public:
 	bool Closed = false;
 
 	/** Step 1, once connected. */
-	void SayHello(const std::string& Sdk, const std::string& SdkVersion, const std::string& Engine, const std::string& PauseMode, const std::string& Unscaled)
+	void SayHello(const std::string& Sdk, const std::string& SdkVersion, const std::string& Engine, const HelloModeInfo& Mode)
 	{
 		Json H = Json::Obj();
 		H["jsonrpc"] = Json::Str("2.0");
@@ -585,10 +621,10 @@ public:
 		P["sdk_version"] = Json::Str(SdkVersion);
 		P["engine"] = Json::Str(Engine);
 		Json Caps = Json::Arr();
-		for (const char* C : {"pause", "resume", "time_scale", "advance", "state"}) Caps.A.push_back(Json::Str(C));
+		for (const std::string& C : Mode.Capabilities) Caps.A.push_back(Json::Str(C));
 		P["capabilities"] = Caps;
-		P["pause_mode"] = Json::Str(PauseMode);
-		P["unscaled_time"] = Json::Str(Unscaled);
+		P["pause_mode"] = Json::Str(Mode.PauseMode);
+		P["unscaled_time"] = Json::Str(Mode.UnscaledTime);
 		P["clock_ms"] = Json::Num(Core->ClockMs);
 		P["frame"] = Json::Num(double(Core->Frames));
 		Send(H);
@@ -651,14 +687,29 @@ private:
 	void Send(const Json& J) { if (!Closed) SendFn(WriteJson(J) + "\n"); }
 };
 
-/** 32 bytes from the platform's random device, as hex. The engine layer may pass its own. */
+/**
+ * A game challenge from 32 random bytes, as lower case hex. The Unreal layer
+ * fills the bytes from the engine's cryptographic source
+ * (RavensightPlaytestTime.cpp), so this header stays engine free.
+ */
+inline std::string ChallengeFromBytes(const std::array<std::uint8_t, 32>& Bytes)
+{
+	std::string Out;
+	static const char* Digits = "0123456789abcdef";
+	for (std::uint8_t B : Bytes) { Out += Digits[B >> 4]; Out += Digits[B & 0xF]; }
+	return Out;
+}
+
+/**
+ * 32 bytes from std::random_device, as hex. For the host check only: the
+ * standard does not promise a cryptographic source, so the game never uses it.
+ */
 inline std::string NewChallenge()
 {
 	std::random_device Rd;
-	std::string Out;
-	static const char* Digits = "0123456789abcdef";
-	for (int I = 0; I < 32; ++I) { unsigned B = Rd() & 0xFF; Out += Digits[B >> 4]; Out += Digits[B & 0xF]; }
-	return Out;
+	std::array<std::uint8_t, 32> Bytes{};
+	for (std::uint8_t& B : Bytes) B = static_cast<std::uint8_t>(Rd() & 0xFF);
+	return ChallengeFromBytes(Bytes);
 }
 
 } // namespace RavensightPlaytest

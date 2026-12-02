@@ -851,11 +851,17 @@ starts itself).
 - **This machine only.** The game connects to the runner on `127.0.0.1`.
   Each side proves it holds a secret that changes on every launch by
   answering the other's random challenge, and the secret itself is never
-  sent; the game obeys nothing until the runner has proved it. Nothing is
-  sent to Ravensight and nothing is charged.
+  sent; the game obeys nothing until the runner has proved it. The game's
+  challenge comes from the engine's own cryptographic random source, the
+  PlatformCrypto plugin that ships with Unreal Engine (the plugin enables
+  it); without it the hook stays off. Nothing is sent to Ravensight and
+  nothing is charged.
 - **A pause always ends.** After 30 seconds without word from the runner the
   game resumes by itself, and it resumes at once if the runner goes away.
-  The runner can never set a scale above 1.
+  Your `OnPlaytestTimeScale` (below) is asked once for the running scale; if
+  it returns false, the plugin still leaves the paused state and tells the
+  runner, so only your own code can keep your game still. The runner can
+  never set a scale above 1.
 - **How it pauses.** `UGameplayStatics::SetGamePaused(true)`; slow motion is
   `SetGlobalTimeDilation(s)`. Actors set to tick while paused, and anything
   on real time, keep moving, and the report says so. A game with its own
