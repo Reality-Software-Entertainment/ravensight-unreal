@@ -2,6 +2,17 @@
 
 All notable changes to this plugin are documented here.
 
+## [Unreleased]
+
+### Added
+
+* `RavensightPlaytest`, a second runtime module (Mac and Linux) that hands
+  the game's own frames to the `ravensight-playtest` CLI over a pipe the CLI
+  opens at launch (`-RavensightPlaytestFd=<fd>`), so a packaged game can be
+  playtested locally without screen capture permission. Inert without the
+  switch; no network, no files, no events. Built and run in a sandboxed Mac
+  Shipping build on Unreal Engine 5.8.3.
+
 ## [0.5.0] - 2026-11-06
 
 Follows the platform's SDK delivery, ads and attribution, exposure and device

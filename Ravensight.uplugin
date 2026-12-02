@@ -19,6 +19,15 @@
 			"Name": "Ravensight",
 			"Type": "Runtime",
 			"LoadingPhase": "PreDefault"
+		},
+		{
+			"Name": "RavensightPlaytest",
+			"Type": "Runtime",
+			"LoadingPhase": "PostEngineInit",
+			"PlatformAllowList": [
+				"Mac",
+				"Linux"
+			]
 		}
 	]
 }
