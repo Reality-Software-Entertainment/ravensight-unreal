@@ -735,26 +735,32 @@ for the rest of the run. Where the runner cannot set the environment, turn
 Auto Initialize off and call `SetPlaytestContext` before `Init`. `IsPlaytest()`
 says whether this is a Playtest run.
 
-### Local playtest frames (Mac and Linux)
+### Local playtest frames and mouse (Mac and Linux)
 
 The plugin has a second, separate module, `RavensightPlaytest`, that lets the
-`ravensight-playtest` CLI see a packaged game it is playing on your own
-machine (`ravensight-playtest run --driver unreal_driver --native-build
+`ravensight-playtest` CLI play a packaged game on your own machine
+(`ravensight-playtest run --driver unreal_driver --native-build
 YourGame.app`). The CLI starts the game with an open pipe and
-`-RavensightPlaytestFd=<fd>`; the module answers each request on that pipe
-with the game's rendered viewport, Slate and UMG included, as a PNG. Mouse and
-keyboard input come from the CLI through the operating system, not through
-this module.
+`-RavensightPlaytestFd=<fd>`, and the module answers two requests on it:
+
+* a frame: the game's rendered viewport, Slate and UMG included, as a PNG;
+* the mouse: move, press or release a button at a pixel of that frame, as the
+  game's own Slate input. The system cursor is never moved and no other
+  window or application is touched.
+
+The keyboard comes from the CLI through the operating system, to the game's
+process only.
 
 * Inert without the switch, and when the descriptor is not a pipe or socket.
-* Reads frame requests only. It sends nothing over the network, opens no port,
-  writes no file and records no events.
+* No keyboard, no console commands, nothing over the network, no open port,
+  no file written and no events recorded.
 * Only the process that launched the game holds the other end of the pipe.
 * Works in a sandboxed Mac Shipping build, because the pipe is inherited.
 * Built for Mac and Linux only; on other platforms the module is not loaded.
 
 Without it, the CLI falls back to capturing the game window, which on macOS
-needs the Screen Recording permission for the terminal that runs the CLI.
+needs the Screen Recording permission for the terminal that runs the CLI, and
+to clicking with the system pointer.
 
 ## Architecture
 
