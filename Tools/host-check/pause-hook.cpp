@@ -36,6 +36,134 @@ static void Subset(const Json& Actual, const Json& Expected, const std::string& 
 	}
 }
 
+// --- The 3D view (contract section 9, vectors view3d) ---------------------------
+
+// Numbers within 0.001, objects with exactly the same keys, everything else equal.
+static bool Near(const Json& A, const Json& E)
+{
+	if (E.K == Json::Kind::Number) return A.K == Json::Kind::Number && std::fabs(A.N - E.N) < 0.001;
+	if (E.K == Json::Kind::Array)
+	{
+		if (A.K != Json::Kind::Array || A.A.size() != E.A.size()) return false;
+		for (std::size_t I = 0; I < E.A.size(); ++I) if (!Near(A.A[I], E.A[I])) return false;
+		return true;
+	}
+	if (E.K == Json::Kind::Object)
+	{
+		if (A.K != Json::Kind::Object || A.O.size() != E.O.size()) return false;
+		for (const auto& Kv : E.O) { const Json* V = A.Get(Kv.first); if (!V || !Near(*V, Kv.second)) return false; }
+		return true;
+	}
+	return WriteJson(A) == WriteJson(E);
+}
+
+static std::vector<double> VecOf(const Json* J)
+{
+	std::vector<double> Out;
+	if (!J || J->K != Json::Kind::Array) return Out;
+	for (const Json& N : J->A)
+	{
+		if (N.K == Json::Kind::String) Out.push_back(N.S == "NaN" ? std::nan("") : N.S == "Infinity" ? HUGE_VAL : -HUGE_VAL);
+		else Out.push_back(N.N);
+	}
+	return Out;
+}
+
+static bool FlagOf(const Json& O, const char* Key) { const Json* J = O.Get(Key); return J && J->K == Json::Kind::Bool && J->B; }
+
+// A vectors view (the wire's keys) as the core's view; nullopt without a camera.
+static std::optional<View3d> ViewOf(const Json& O)
+{
+	const Json* C = O.Get("camera");
+	if (!C || !C->IsObj()) return std::nullopt;
+	View3d V;
+	V.CameraPosition = VecOf(C->Get("position"));
+	V.CameraForward = VecOf(C->Get("forward"));
+	V.CameraUp = VecOf(C->Get("up"));
+	V.Obstructed = FlagOf(*C, "obstructed");
+	if (const Json* By = C->Get("obstructed_by")) V.ObstructedBy = By->S;
+	if (const Json* P = O.Get("player"); P && P->IsObj())
+	{
+		V.HasPlayer = true;
+		if (const Json* N = P->Get("name")) V.PlayerName = N->S;
+		V.PlayerPosition = VecOf(P->Get("position"));
+		V.PlayerVelocity = VecOf(P->Get("velocity"));
+		V.Grounded = FlagOf(*P, "grounded");
+		V.AgainstWall = FlagOf(*P, "against_wall");
+	}
+	if (const Json* W = O.Get("world"); W && W->IsObj())
+	{
+		V.HasWorld = true;
+		V.WorldMin = VecOf(W->Get("min"));
+		V.WorldMax = VecOf(W->Get("max"));
+	}
+	V.GamePaused = FlagOf(O, "game_paused");
+	return V;
+}
+
+static void View3dVectors(const Json& S)
+{
+	const Json* L = S.Get("limits");
+	Check(std::size_t(L->Get("max_bytes")->N) == View3dMaxBytes && std::size_t(L->Get("max_name_chars")->N) == View3dMaxNameChars
+		&& L->Get("max_abs")->N == View3dMaxAbs && L->Get("min_direction_length")->N == View3dMinDirection, "view3d limits");
+	int Encoded = 0;
+	for (const Json& C : S.Get("encode")->A)
+	{
+		auto Got = EncodeView3d(ViewOf(*C.Get("view")));
+		const Json& Want = *C.Get("expect");
+		Check(Want.K == Json::Kind::Null ? !Got : (Got && Near(*Got, Want)), "view3d encode " + C.Get("name")->S + (Got ? " got " + WriteJson(*Got) : " got null"));
+		++Encoded;
+	}
+	Check(Encoded >= 20, "view3d encode rows");
+	int Rows = 0;
+	for (const Json& C : S.Get("hello")->A)
+	{
+		if (!C.Get("engine_clock")->B) continue; // Unreal always has an engine clock
+		++Rows;
+		HelloModeInfo M = WithView3d(HelloMode(true, C.Get("handler")->B, false), C.Get("view3d")->B);
+		Json Caps = Json::Arr();
+		for (const std::string& Cap : M.Capabilities) Caps.A.push_back(Json::Str(Cap));
+		Check(WriteJson(Caps) == WriteJson(*C.Get("expect")->Get("capabilities")), "view3d hello " + C.Get("name")->S);
+	}
+	Check(Rows == 3, "three engine clock view3d hello rows");
+	Check(WithView3d(HelloMode(false, false, false), true).Capabilities.empty(), "a none hello never offers the view");
+	for (const Json& C : S.Get("requests")->A)
+	{
+		const std::string Name = "view3d request " + C.Get("name")->S;
+		const std::string Provider = C.Get("provider")->S;
+		TimeCore Core;
+		const Json Raw = C.Has("view") ? *C.Get("view") : Json();
+		// "throws": exceptions are off in the engine, so a failing provider returns nullopt.
+		if (Provider == "view") Core.ViewProvider = [Raw]() { return ViewOf(Raw); };
+		else if (Provider == "no_view" || Provider == "throws") Core.ViewProvider = []() { return std::optional<View3d>(); };
+		if (C.Get("start")->S == "paused") Core.Handle(*ParseJson("{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"pause\"}"));
+		auto A = Core.Handle(*C.Get("request"));
+		const Json* E = C.Get("expect");
+		if (E->Has("error"))
+		{
+			Check(A && A->Has("error") && Same(*A->Get("error")->Get("code"), *E->Get("error")), Name + " error");
+			Check(Core.Paused == E->Get("after")->Get("paused")->B, Name + " after");
+			continue;
+		}
+		const Json* R = A ? A->Get("result") : nullptr;
+		Check(R != nullptr, Name + " result");
+		if (!R) continue;
+		Subset(*R, *E->Get("result"), Name);
+		if (E->Has("no_view3d")) Check(!R->Has("view3d"), Name + " has no view3d");
+		else Check(R->Has("view3d") && Near(*R->Get("view3d"), *E->Get("view3d")), Name + " view3d");
+	}
+	for (const Json& C : S.Get("unreal_axes")->A)
+	{
+		const Json* U = C.Get("ue");
+		std::vector<double> Got = UnrealToContract(U->A[0].N, U->A[1].N, U->A[2].N, C.Get("direction")->B);
+		Json G = Json::Arr();
+		for (double N : Got) G.A.push_back(Json::Num(N));
+		Check(Near(G, *C.Get("expect")), "view3d unreal axes " + C.Get("name")->S);
+	}
+	Check(CleanName("\xF0\x9F\x98\x80\x01x") == "\xF0\x9F\x98\x80x", "a name keeps a four byte character and loses a control character");
+	Check(CleanName(std::string(200, 'W')).size() == 64, "a name is cut to 64 characters");
+}
+
 int main(int Argc, char** Argv)
 {
 	std::string Path = Argc > 1 ? Argv[1] : "Source/Ravensight/Private/Tests/Fixtures/pause-hook-vectors.json";
@@ -235,6 +363,8 @@ int main(int Argc, char** Argv)
 		Json Bad = Json::Str(std::string(64, 'A'));
 		Check(!SameHex(&Bad, std::string(64, 'A')), "same_hex checks the shape first");
 	}
+
+	View3dVectors(*V.Get("view3d"));
 
 	std::cout << "pause hook: " << Checks << " checks, " << Failures << " failed (host check, not an Unreal build)\n";
 	return Failures == 0 ? 0 : 1;

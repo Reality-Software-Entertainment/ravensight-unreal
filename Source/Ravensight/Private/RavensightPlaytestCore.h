@@ -380,6 +380,122 @@ inline std::string VerifyRunnerAnswer(const Json& M, const std::string& NonceHex
 	return Proof(NonceHex, "game", Rc->S);
 }
 
+// --- The 3D view (contract section 9) ------------------------------------------
+
+/**
+ * The game's 3D view in the contract's units: metres, Y up. The Unreal layer
+ * converts from centimetres and Z up with UnrealToContract. Vectors are
+ * std::vector so a malformed one (not three numbers) can be represented and
+ * refused like any other.
+ */
+struct View3d {
+	std::vector<double> CameraPosition, CameraForward, CameraUp;
+	bool Obstructed = false;
+	std::string ObstructedBy;
+	bool HasPlayer = false;
+	std::string PlayerName;
+	std::vector<double> PlayerPosition, PlayerVelocity;
+	bool Grounded = false;
+	bool AgainstWall = false;
+	bool HasWorld = false;
+	std::vector<double> WorldMin, WorldMax;
+	bool GamePaused = false;
+};
+
+constexpr std::size_t View3dMaxBytes = 4096;
+constexpr std::size_t View3dMaxNameChars = 64;
+constexpr double View3dMaxAbs = 1000000.0;
+constexpr double View3dMinDirection = 0.000001;
+
+/** Unreal's centimetres and Z up as the contract's metres and Y up; a direction is not divided. */
+inline std::vector<double> UnrealToContract(double X, double Y, double Z, bool Direction)
+{
+	const double K = Direction ? 1.0 : 100.0;
+	return {X / K, Z / K, Y / K};
+}
+
+/** Rounded to 3 decimals, half away from zero, never -0. */
+inline double Round3(double V) { return std::round(V * 1000.0) / 1000.0 + 0.0; }
+
+/** No control characters, at most 64 code points (UTF-8 in and out). */
+inline std::string CleanName(const std::string& S)
+{
+	std::string Out;
+	std::size_t Count = 0;
+	for (std::size_t I = 0; I < S.size();)
+	{
+		unsigned char C = static_cast<unsigned char>(S[I]);
+		std::size_t N = C < 0x80 ? 1 : (C >> 5) == 0x6 ? 2 : (C >> 4) == 0xE ? 3 : (C >> 3) == 0x1E ? 4 : 1;
+		if (I + N > S.size()) break;
+		if (N == 1 && (C < 0x20 || C == 0x7f)) { ++I; continue; }
+		if (Count >= View3dMaxNameChars) break;
+		Out.append(S, I, N);
+		++Count;
+		I += N;
+	}
+	return Out;
+}
+
+/** The view3d object the SDK answers (vectors view3d.encode), or nullopt for no view (JSON null). */
+inline std::optional<Json> EncodeView3d(const std::optional<View3d>& In)
+{
+	if (!In) return std::nullopt;
+	const View3d& V = *In;
+	bool Bad = false;
+	auto Vec = [&Bad](const std::vector<double>& A) {
+		Json J = Json::Arr();
+		if (A.size() != 3) { Bad = true; return J; }
+		for (double N : A)
+		{
+			if (!std::isfinite(N) || std::fabs(N) > View3dMaxAbs) { Bad = true; return J; }
+			J.A.push_back(Json::Num(Round3(N)));
+		}
+		return J;
+	};
+	auto Unit = [&Bad, &Vec](const std::vector<double>& A) {
+		Json J = Vec(A);
+		if (Bad) return J;
+		const double L = std::sqrt(A[0] * A[0] + A[1] * A[1] + A[2] * A[2]);
+		if (!(L >= View3dMinDirection)) { Bad = true; return J; }
+		J = Json::Arr();
+		for (double N : A) J.A.push_back(Json::Num(Round3(N / L)));
+		return J;
+	};
+	Json Out = Json::Obj();
+	Json& Cam = Out["camera"];
+	Cam["position"] = Vec(V.CameraPosition);
+	Cam["forward"] = Unit(V.CameraForward);
+	Cam["up"] = Unit(V.CameraUp);
+	Cam["obstructed"] = Json::Boolean(V.Obstructed);
+	if (V.Obstructed)
+	{
+		const std::string By = CleanName(V.ObstructedBy);
+		if (!By.empty()) Cam["obstructed_by"] = Json::Str(By);
+	}
+	if (V.HasPlayer)
+	{
+		Json& P = Out["player"];
+		const std::string Name = CleanName(V.PlayerName);
+		P["name"] = Json::Str(Name.empty() ? "player" : Name);
+		P["position"] = Vec(V.PlayerPosition);
+		P["velocity"] = Vec(V.PlayerVelocity);
+		P["grounded"] = Json::Boolean(V.Grounded);
+		P["against_wall"] = Json::Boolean(V.AgainstWall);
+	}
+	if (V.HasWorld)
+	{
+		Json Min = Vec(V.WorldMin), Max = Vec(V.WorldMax);
+		if (!Bad && Min.A[0].N <= Max.A[0].N && Min.A[1].N <= Max.A[1].N && Min.A[2].N <= Max.A[2].N)
+		{
+			Out["world"]["min"] = Min;
+			Out["world"]["max"] = Max;
+		}
+	}
+	Out["game_paused"] = Json::Boolean(V.GamePaused);
+	if (Bad || WriteJson(Out).size() > View3dMaxBytes) return std::nullopt;
+	return Out;
+}
+
 // --- The time core --------------------------------------------------------------
 
 class TimeCore {
@@ -395,6 +511,13 @@ public:
 	double Initial = 1.0;
 	double ClockMs = 0.0;
 	long long Frames = 0;
+
+	/**
+	 * The game's 3D view for `state` with `view3d: true` (contract section 9);
+	 * unset when the game offers none. Called on the thread that ticks the
+	 * channel. nullopt is no view right now, or a view the game could not read.
+	 */
+	std::function<std::optional<View3d>()> ViewProvider;
 
 	double EngineScale() const { return Paused ? 0.0 : Scale; }
 	bool Busy() const { return Adv.has_value(); }
@@ -456,8 +579,17 @@ public:
 		}
 		if (Name == "state")
 		{
+			const Json* Want = Params.Get("view3d");
+			if (Want && Want->K != Json::Kind::Bool) return Error(IdJ, -32602, "view3d must be true or false");
 			if (Paused && WatchdogAt >= 0) Arm(TimeoutMs);
-			return Ok(IdJ);
+			Json A = Ok(IdJ);
+			if (Want && Want->B && ViewProvider)
+			{
+				// Exceptions are off in the engine: a provider that fails returns nullopt, which answers null.
+				const std::optional<Json> Encoded = EncodeView3d(ViewProvider());
+				A["result"]["view3d"] = Encoded ? *Encoded : Json();
+			}
+			return A;
 		}
 		return Error(IdJ, -32601, "unknown method");
 	}
@@ -587,6 +719,13 @@ inline HelloModeInfo HelloMode(bool EngineClock, bool Hooked, bool UnscaledTimeS
 	if (Hooked) return {"callback", UnscaledTimeStops ? "stops" : "keeps_running", All};
 	if (EngineClock) return {"engine", "keeps_running", All};
 	return {"none", "unknown", {}};
+}
+
+/** The mode with the 3D view offered (vectors view3d.hello): never for a "none" hello. */
+inline HelloModeInfo WithView3d(HelloModeInfo Mode, bool View3dOffered)
+{
+	if (View3dOffered && Mode.PauseMode != "none") Mode.Capabilities.push_back("view3d");
+	return Mode;
 }
 
 // --- The game's end of the line protocol (no sockets) ------------------------------
