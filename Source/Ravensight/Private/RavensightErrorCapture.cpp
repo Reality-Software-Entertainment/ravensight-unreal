@@ -90,6 +90,121 @@ namespace
 		return Out;
 	}
 
+	/** Like ReplaceAll, but a miss may set Resume past Index: no match can start before it, which keeps a pass linear. */
+	template <typename FMatcher>
+	FString ReplaceAllResume(const FString& Text, FMatcher Match)
+	{
+		FString Out;
+		int32 Index = 0;
+		while (Index < Text.Len())
+		{
+			FString Replacement;
+			int32 Resume = -1;
+			const int32 End = Match(Index, Replacement, Resume);
+			if (End > Index)
+			{
+				Out += Replacement;
+				Index = End;
+			}
+			else if (Resume > Index + 1)
+			{
+				for (; Index < Resume; ++Index)
+				{
+					Out.AppendChar(Text[Index]);
+				}
+			}
+			else
+			{
+				Out.AppendChar(Text[Index]);
+				++Index;
+			}
+		}
+		return Out;
+	}
+
+	/** The code unit at Index without sign extension (the host check's TCHAR is a signed char). */
+	uint32 Unit(const FString& Text, int32 Index)
+	{
+		if (sizeof(TCHAR) == 1)
+		{
+			return static_cast<uint32>(static_cast<unsigned char>(Text[Index]));
+		}
+		return static_cast<uint32>(Text[Index]) & (sizeof(TCHAR) == 2 ? 0xFFFFu : 0xFFFFFFFFu);
+	}
+
+	/** A UTF-8 continuation byte, when TCHAR is one byte (the host check); never in UTF-16 or UTF-32 text. */
+	bool IsContinuation(const FString& Text, int32 Index)
+	{
+		return sizeof(TCHAR) == 1 && (Unit(Text, Index) & 0xC0) == 0x80;
+	}
+
+	/**
+	 * The length in TCHARs of the whitespace character at Index, 0 when there
+	 * is none: JavaScript's \s, which the server uses (contract version 8).
+	 * U+0009 to U+000D, U+0020, U+00A0, U+1680, U+2000 to U+200A, U+2028,
+	 * U+2029, U+202F, U+205F, U+3000 and U+FEFF. One code unit in UTF-16 or
+	 * UTF-32; decoded from UTF-8 when TCHAR is one byte.
+	 */
+	int32 SpaceLen(const FString& Text, int32 Index)
+	{
+		const uint32 V = Unit(Text, Index);
+		if (V == ' ' || (V >= 0x09 && V <= 0x0D))
+		{
+			return 1;
+		}
+		if (V < 0x80)
+		{
+			return 0;
+		}
+		if (sizeof(TCHAR) > 1)
+		{
+			const bool bSpace = V == 0xA0 || V == 0x1680 || (V >= 0x2000 && V <= 0x200A) || V == 0x2028 || V == 0x2029
+				|| V == 0x202F || V == 0x205F || V == 0x3000 || V == 0xFEFF;
+			return bSpace ? 1 : 0;
+		}
+		const uint32 B1 = Index + 1 < Text.Len() ? Unit(Text, Index + 1) : 0;
+		if (V == 0xC2)
+		{
+			return B1 == 0xA0 ? 2 : 0;
+		}
+		const uint32 B2 = Index + 2 < Text.Len() ? Unit(Text, Index + 2) : 0;
+		const bool bSpace = (V == 0xE1 && B1 == 0x9A && B2 == 0x80)
+			|| (V == 0xE2 && B1 == 0x80 && ((B2 >= 0x80 && B2 <= 0x8A) || B2 == 0xA8 || B2 == 0xA9 || B2 == 0xAF))
+			|| (V == 0xE2 && B1 == 0x81 && B2 == 0x9F) || (V == 0xE3 && B1 == 0x80 && B2 == 0x80)
+			|| (V == 0xEF && B1 == 0xBB && B2 == 0xBF);
+		return bSpace ? 3 : 0;
+	}
+
+	/** A URL stop: whitespace, a quote, < or >. */
+	bool IsUrlStop(const FString& Text, int32 Index)
+	{
+		return IsQuoteOrAngle(Text[Index]) || SpaceLen(Text, Index) > 0;
+	}
+
+	/** From Index, the end of [^\s/?#'"<>]* and the last '@' in it (-1 if none). */
+	int32 ScanUserinfo(const FString& Text, int32 Index, int32& LastAt)
+	{
+		LastAt = -1;
+		while (Index < Text.Len() && !Is(Text[Index], '/') && !Is(Text[Index], '?') && !Is(Text[Index], '#') && !IsUrlStop(Text, Index))
+		{
+			if (Is(Text[Index], '@')) LastAt = Index;
+			++Index;
+		}
+		return Index;
+	}
+
+	/** From Index, the host and path [^\s?#'"<>]* (its end in PathEnd), then the end of an optional [?#][^\s'"<>]* (a '(' does not end it). */
+	int32 ScanHostAndQuery(const FString& Text, int32 Index, int32& PathEnd)
+	{
+		while (Index < Text.Len() && !Is(Text[Index], '?') && !Is(Text[Index], '#') && !IsUrlStop(Text, Index)) ++Index;
+		PathEnd = Index;
+		if (Index < Text.Len() && (Is(Text[Index], '?') || Is(Text[Index], '#')))
+		{
+			while (Index < Text.Len() && !IsUrlStop(Text, Index)) ++Index;
+		}
+		return Index;
+	}
+
 	bool HasDigit(const FString& Text, int32 From, int32 To)
 	{
 		for (int32 Index = From; Index < To; ++Index)
@@ -104,56 +219,120 @@ namespace
 
 	// --- Scrub steps ------------------------------------------------------------
 
-	/** scheme://[user@]host/path[?query][#fragment] keeps scheme, host and path. */
+	bool IsV7SchemeChar(TCHAR C) { return IsAlnum(C) || Is(C, '+') || Is(C, '.') || Is(C, '-'); }
+
+	/**
+	 * 1. scheme://[user@]host/path[?query][#fragment] keeps scheme, host and
+	 * path. Version 7's rule, unchanged: the scheme starts with a letter where
+	 * the character before is not one of [a-z0-9+.-]. One start per run of
+	 * that alphabet, so linear.
+	 */
 	FString ScrubUrls(const FString& Text)
 	{
-		return ReplaceAll(Text, [&Text](int32 Start, FString& Out) -> int32
+		return ReplaceAllResume(Text, [&Text](int32 Start, FString& Out, int32& Resume) -> int32
 		{
-			if (!IsAlpha(Text[Start]) || !WordStart(Text, Start))
+			if (!IsV7SchemeChar(Text[Start]) || (Start > 0 && IsV7SchemeChar(Text[Start - 1])))
 			{
 				return -1;
 			}
-			int32 Index = Start + 1;
-			while (Index < Text.Len() && (IsAlnum(Text[Index]) || Is(Text[Index], '+') || Is(Text[Index], '.') || Is(Text[Index], '-')))
+			int32 Index = Start;
+			while (Index < Text.Len() && IsV7SchemeChar(Text[Index])) ++Index;
+			if (!IsAlpha(Text[Start]) || !At(Text, Index, "://", false))
 			{
-				++Index;
-			}
-			if (!At(Text, Index, "://", false))
-			{
+				Resume = Index; // every start inside this run stops at the same place
 				return -1;
 			}
 			Index += 3;
 			const int32 SchemeEnd = Index;
-
-			// user:password@ before the host.
-			int32 Probe = Index;
-			while (Probe < Text.Len() && !IsSpace(Text[Probe]) && !Is(Text[Probe], '/') && !Is(Text[Probe], '?')
-				&& !Is(Text[Probe], '#') && !Is(Text[Probe], '@') && !IsQuoteOrAngle(Text[Probe]))
+			// user:password@ before the host, up to the LAST '@' before the path.
+			int32 LastAt = -1;
+			ScanUserinfo(Text, Index, LastAt);
+			if (LastAt >= 0)
 			{
-				++Probe;
+				Index = LastAt + 1;
 			}
-			if (Probe < Text.Len() && Is(Text[Probe], '@'))
-			{
-				Index = Probe + 1;
-			}
-
 			const int32 PathStart = Index;
-			while (Index < Text.Len() && !IsSpace(Text[Index]) && !Is(Text[Index], '?') && !Is(Text[Index], '#') && !IsQuoteOrAngle(Text[Index]))
-			{
-				++Index;
-			}
-			const int32 PathEnd = Index;
-
-			if (Index < Text.Len() && (Is(Text[Index], '?') || Is(Text[Index], '#')))
-			{
-				while (Index < Text.Len() && !IsSpace(Text[Index]) && !IsQuoteOrAngle(Text[Index]))
-				{
-					++Index;
-				}
-			}
-
+			int32 PathEnd = Index;
+			const int32 End = ScanHostAndQuery(Text, Index, PathEnd);
 			Out = Slice(Text, Start, SchemeEnd) + Slice(Text, PathStart, PathEnd);
-			return Index;
+			return End;
+		});
+	}
+
+	/**
+	 * Whether the character at Index is a word character of the last URL
+	 * passes (contract version 8): an ASCII letter or digit, _ + . -, or a
+	 * character outside ASCII that is not whitespace.
+	 */
+	bool IsSchemeWordAt(const FString& Text, int32 Index)
+	{
+		const uint32 V = Unit(Text, Index);
+		if (V < 0x80)
+		{
+			return IsAlnum(Text[Index]) || Is(Text[Index], '_') || Is(Text[Index], '+') || Is(Text[Index], '.') || Is(Text[Index], '-');
+		}
+		return IsContinuation(Text, Index) || SpaceLen(Text, Index) == 0;
+	}
+
+	/** The end of the (possibly empty) scheme word at Start when :// follows it, or -1. A word starts only on a character boundary after a non-word character. */
+	int32 SchemeWordEnd(const FString& Text, int32 Start)
+	{
+		if (IsContinuation(Text, Start))
+		{
+			return -1;
+		}
+		if (Start > 0)
+		{
+			int32 Lead = Start - 1;
+			while (Lead > 0 && Start - Lead < 4 && IsContinuation(Text, Lead)) --Lead;
+			if (IsSchemeWordAt(Text, Lead))
+			{
+				return -1;
+			}
+		}
+		int32 Index = Start;
+		while (Index < Text.Len() && IsSchemeWordAt(Text, Index)) ++Index;
+		return At(Text, Index, "://", false) ? Index + 3 : -1;
+	}
+
+	/**
+	 * 13 and 14. The last URL passes (contract version 8), after the long
+	 * runs, so they only ever remove more than version 7 did. Pass A: every
+	 * word:// loses a userinfo ...@ right after it, without consuming the path
+	 * (a URL nested in another URL's path loses its password too). Pass B:
+	 * word://host/path loses its query and fragment wherever the word starts
+	 * (1.https://, a letter outside ASCII, [token]://, (://).
+	 */
+	FString ScrubUrlsLast(const FString& Text)
+	{
+		const FString AfterUserinfo = ReplaceAll(Text, [&Text](int32 Start, FString& Out) -> int32
+		{
+			const int32 SchemeEnd = SchemeWordEnd(Text, Start);
+			if (SchemeEnd < 0)
+			{
+				return -1;
+			}
+			int32 LastAt = -1;
+			ScanUserinfo(Text, SchemeEnd, LastAt);
+			if (LastAt < 0)
+			{
+				return -1;
+			}
+			Out = Slice(Text, Start, SchemeEnd);
+			return LastAt + 1;
+		});
+		const FString& T = AfterUserinfo;
+		return ReplaceAll(T, [&T](int32 Start, FString& Out) -> int32
+		{
+			const int32 SchemeEnd = SchemeWordEnd(T, Start);
+			if (SchemeEnd < 0)
+			{
+				return -1;
+			}
+			int32 PathEnd = SchemeEnd;
+			const int32 End = ScanHostAndQuery(T, SchemeEnd, PathEnd);
+			Out = Slice(T, Start, PathEnd);
+			return End;
 		});
 	}
 
@@ -175,7 +354,7 @@ namespace
 			}
 			int32 Index = Start + 6;
 			const int32 SpaceStart = Index;
-			while (Index < Text.Len() && IsSpace(Text[Index])) ++Index;
+			while (Index < Text.Len() && SpaceLen(Text, Index) > 0) Index += SpaceLen(Text, Index);
 			if (Index == SpaceStart) return -1;
 			const int32 TokenStart = Index;
 			while (Index < Text.Len() && IsBearerChar(Text[Index])) ++Index;
@@ -186,7 +365,10 @@ namespace
 		});
 
 		const FString AfterBearer = Step;
-		Step = ReplaceAll(AfterBearer, [&AfterBearer](int32 Start, FString& Out) -> int32
+		// Version 7's exact output in linear time (contract version 8): a
+		// failed start skips to the end of its first segment, because every
+		// later start in that segment fails the same way.
+		Step = ReplaceAllResume(AfterBearer, [&AfterBearer](int32 Start, FString& Out, int32& Resume) -> int32
 		{
 			const FString& T = AfterBearer;
 			if (!WordStart(T, Start) || !At(T, Start, "eyJ", false))
@@ -194,9 +376,10 @@ namespace
 				return -1;
 			}
 			int32 Index = Start + 3;
-			const int32 First = Index;
 			while (Index < T.Len() && IsUrlSafeB64(T[Index])) ++Index;
-			if (Index == First || Index >= T.Len() || !Is(T[Index], '.')) return -1;
+			const int32 FirstEnd = Index;
+			Resume = FirstEnd;
+			if (Index == Start + 3 || Index >= T.Len() || !Is(T[Index], '.')) return -1;
 			++Index;
 			const int32 Second = Index;
 			while (Index < T.Len() && IsUrlSafeB64(T[Index])) ++Index;
@@ -263,7 +446,11 @@ namespace
 			}
 			int32 LocalStart = At_;
 			while (LocalStart > Copied && IsEmailLocal(Text[LocalStart - 1])) --LocalStart;
-			if (LocalStart == At_)
+			// Version 7's rule exactly: an address starts only where the
+			// character before, in the original text, is not a local part
+			// character, so never right after a match (the glued pass after
+			// the long runs takes those).
+			if (LocalStart == At_ || (LocalStart > 0 && IsEmailLocal(Text[LocalStart - 1])))
 			{
 				continue;
 			}
@@ -281,6 +468,42 @@ namespace
 		return Out;
 	}
 
+	/**
+	 * Glued emails (contract version 8), after the long runs: at the end of
+	 * every [email], an address that starts right there becomes [email] too,
+	 * as many times in a row as one is found. It starts only at an [email],
+	 * so it is linear.
+	 */
+	FString ScrubGluedEmails(const FString& Text)
+	{
+		return ReplaceAll(Text, [&Text](int32 Start, FString& Out) -> int32
+		{
+			if (!At(Text, Start, "[email]", false))
+			{
+				return -1;
+			}
+			int32 End = Start + 7;
+			int32 Count = 0;
+			for (;;)
+			{
+				int32 Local = End;
+				while (Local < Text.Len() && IsEmailLocal(Text[Local])) ++Local;
+				if (Local == End || Local >= Text.Len() || !Is(Text[Local], '@')) break;
+				const int32 Next = EmailDomainEnd(Text, Local + 1);
+				if (Next < 0) break;
+				End = Next;
+				++Count;
+			}
+			if (Count == 0)
+			{
+				return -1;
+			}
+			Out = FString();
+			for (int32 Index = 0; Index <= Count; ++Index) Out += TEXT("[email]");
+			return End;
+		});
+	}
+
 	/** A home folder is the whole segment up to the next slash, quote, <, >,
 	 *  ':' or end of line, spaces included (contract 5): a name can be Jo Ann. */
 	bool IsHomeNameChar(TCHAR C)
@@ -293,7 +516,8 @@ namespace
 	{
 		const FString Windows = ReplaceAll(Text, [&Text](int32 Start, FString& Out) -> int32
 		{
-			if (!IsAlpha(Text[Start]) || !WordStart(Text, Start) || Start + 2 >= Text.Len() || !Is(Text[Start + 1], ':'))
+			// No word boundary before the drive letter: 1C:\Users\ann loses ann too.
+			if (!IsAlpha(Text[Start]) || Start + 2 >= Text.Len() || !Is(Text[Start + 1], ':'))
 			{
 				return -1;
 			}
@@ -311,9 +535,8 @@ namespace
 				return -1;
 			}
 			++Index;
-			const int32 NameStart = Index;
+			// The name may be empty (C:\Users\/...), as the server's [^...]* allows.
 			while (Index < Text.Len() && IsHomeNameChar(Text[Index])) ++Index;
-			if (Index == NameStart) return -1;
 			Out = TEXT("~");
 			return Index;
 		});
@@ -324,9 +547,8 @@ namespace
 			if (At(Windows, Start, "/Users/", false)) Index = Start + 7;
 			else if (At(Windows, Start, "/home/", false)) Index = Start + 6;
 			if (Index < 0) return -1;
-			const int32 NameStart = Index;
+			// The name may be empty (C:\Users\/...), as the server's [^...]* allows.
 			while (Index < Windows.Len() && IsHomeNameChar(Windows[Index])) ++Index;
-			if (Index == NameStart) return -1;
 			Out = TEXT("~");
 			return Index;
 		});
@@ -361,82 +583,133 @@ namespace
 
 	bool IsIpv6Char(TCHAR C) { return IsHex(C) || Is(C, ':'); }
 
-	/** A full (eight groups) or :: compressed IPv6 address with a digit, as one maximal run of hex and colons. */
-	bool IsIpv6(const FString& Run)
+	/** Hex digits at Index, at most Limit counted. */
+	int32 HexRun(const FString& Text, int32 Index, int32 Limit)
 	{
-		if (!HasDigit(Run, 0, Run.Len()))
-		{
-			return false;
-		}
-
-		int32 Doubles = 0;
-		for (int32 Index = 0; Index + 1 < Run.Len(); ++Index)
-		{
-			if (Is(Run[Index], ':') && Is(Run[Index + 1], ':'))
-			{
-				if (Index + 2 < Run.Len() && Is(Run[Index + 2], ':')) return false;
-				++Doubles;
-				++Index;
-			}
-		}
-		if (Doubles > 1) return false;
-
-		int32 Groups = 0;
-		int32 Filled = 0;
-		int32 Length = 0;
-		bool bEmpty = false;
-		for (int32 Index = 0; Index <= Run.Len(); ++Index)
-		{
-			if (Index == Run.Len() || Is(Run[Index], ':'))
-			{
-				++Groups;
-				if (Length == 0) bEmpty = true; else ++Filled;
-				if (Length > 4) return false;
-				Length = 0;
-			}
-			else
-			{
-				++Length;
-			}
-		}
-
-		if (Doubles == 0)
-		{
-			return Groups == 8 && !bEmpty;
-		}
-		return Filled <= 7;
+		int32 Count = 0;
+		while (Index + Count < Text.Len() && Count < Limit && IsHex(Text[Index + Count])) ++Count;
+		return Count;
 	}
 
-	FString ScrubIpv6(const FString& Text)
+	bool WordEnd(const FString& Text, int32 Index) { return Index >= Text.Len() || !IsWord(Text[Index]); }
+
+	/** \b([0-9a-f]{1,4}:){7}[0-9a-f]{1,4}\b, digit or not, as the server's expression. */
+	FString ScrubIpv6Full(const FString& Text)
 	{
 		return ReplaceAll(Text, [&Text](int32 Start, FString& Out) -> int32
 		{
-			if (!IsIpv6Char(Text[Start]))
-			{
-				return -1;
-			}
-			if (Start > 0 && (IsWord(Text[Start - 1]) || Is(Text[Start - 1], ':')))
+			if (!IsHex(Text[Start]) || !WordStart(Text, Start))
 			{
 				return -1;
 			}
 			int32 Index = Start;
-			bool bColon = false;
+			for (int32 Group = 0; Group < 8; ++Group)
+			{
+				const int32 N = HexRun(Text, Index, 5);
+				if (N < 1 || N > 4) return -1;
+				Index += N;
+				if (Group < 7)
+				{
+					if (Index >= Text.Len() || !Is(Text[Index], ':')) return -1;
+					++Index;
+				}
+			}
+			if (!WordEnd(Text, Index)) return -1;
+			Out = TEXT("[ip]"); // eight groups are an address, digit or not (contract version 8)
+			return Index;
+		});
+	}
+
+	/**
+	 * (\b h(:h){0,6})? :: (h(:h){0,6}\b)? replaced by [ip] only when the match
+	 * has a digit; a match without one is kept as it is (Face::Add).
+	 */
+	FString ScrubIpv6Short(const FString& Text)
+	{
+		return ReplaceAll(Text, [&Text](int32 Start, FString& Out) -> int32
+		{
+			int32 Index = Start;
+			if (IsHex(Text[Start]) && WordStart(Text, Start))
+			{
+				int32 Probe = Start;
+				for (int32 Groups = 0; Groups < 7;)
+				{
+					const int32 N = HexRun(Text, Probe, 5);
+					if (N < 1 || N > 4) break;
+					Probe += N;
+					++Groups;
+					if (At(Text, Probe, "::", false))
+					{
+						Index = Probe;
+						break;
+					}
+					if (Probe < Text.Len() && Is(Text[Probe], ':') && Groups < 7)
+					{
+						++Probe;
+						continue;
+					}
+					break;
+				}
+			}
+			if (!At(Text, Index, "::", false))
+			{
+				return -1;
+			}
+			Index += 2;
+			// The right part: the longest prefix of whole groups that ends on a word boundary.
+			int32 End = Index;
+			int32 Probe = Index;
+			for (int32 Group = 0; Group < 7; ++Group)
+			{
+				const int32 N = HexRun(Text, Probe, 5);
+				if (N < 1 || N > 4) break;
+				Probe += N;
+				if (WordEnd(Text, Probe)) End = Probe;
+				if (Group < 6 && Probe + 1 < Text.Len() && Is(Text[Probe], ':') && IsHex(Text[Probe + 1]))
+				{
+					++Probe;
+					continue;
+				}
+				break;
+			}
+			Out = HasDigit(Text, Start, End) ? FString(TEXT("[ip]")) : Slice(Text, Start, End);
+			return End;
+		});
+	}
+
+	FString ScrubIpv6(const FString& Text)
+	{
+		return ScrubIpv6Short(ScrubIpv6Full(Text));
+	}
+
+	/**
+	 * (?<![0-9A-Fa-f:])[0-9A-Fa-f:]*:\[ip\] becomes [ip] when it holds ::
+	 * (contract version 8): a short form that ended in an IPv4 address, which
+	 * the IPv4 rule already replaced (::ffff:[ip], ::[ip]). Runs after the
+	 * long runs, so it never starts inside a run. One start per run.
+	 */
+	FString ScrubIpv6Mapped(const FString& Text)
+	{
+		return ReplaceAllResume(Text, [&Text](int32 Start, FString& Out, int32& Resume) -> int32
+		{
+			if (!IsIpv6Char(Text[Start]) || (Start > 0 && IsIpv6Char(Text[Start - 1])))
+			{
+				return -1;
+			}
+			int32 Index = Start;
+			bool bDouble = false;
 			while (Index < Text.Len() && IsIpv6Char(Text[Index]))
 			{
-				bColon = bColon || Is(Text[Index], ':');
+				bDouble = bDouble || (Index > Start && Is(Text[Index], ':') && Is(Text[Index - 1], ':'));
 				++Index;
 			}
-			if (!bColon || (Index < Text.Len() && IsWord(Text[Index])))
+			if (!Is(Text[Index - 1], ':') || !At(Text, Index, "[ip]", false))
 			{
+				Resume = Index;
 				return -1;
 			}
-			const FString Run = Slice(Text, Start, Index);
-			if (!IsIpv6(Run))
-			{
-				return -1;
-			}
-			Out = TEXT("[ip]");
-			return Index;
+			Out = bDouble ? FString(TEXT("[ip]")) : Slice(Text, Start, Index + 4);
+			return Index + 4;
 		});
 	}
 
@@ -481,12 +754,46 @@ namespace
 		return true;
 	}
 
+	// Contract version 7, ported from the server's errorScrub.js rule 6. A
+	// run of 32 or more of [A-Za-z0-9+/=_-] becomes [token] unless it is a
+	// name or a path; scrubbing wins on doubt.
+
 	/**
-	 * A path word: one or more parts joined by '_' or '-', each part
-	 * lowercase, CamelCase, or an acronym of 1 to 6 capitals or digits, so
-	 * BP_Player_Controller_2026 is a word.
+	 * A word part: lowercase, CamelCase or an acronym (1 to 6 capitals or
+	 * digits), always under 32 characters; its digits are one run of at most
+	 * 4 at its end (^[^0-9]*[0-9]{0,4}$), and an acronym with both a capital
+	 * and a digit is at most 3 characters (slot2, 2026, UE5; not
+	 * abc123def456 or AB12).
 	 */
-	bool IsPathWord(const FString& T, int32 From, int32 To)
+	bool IsWordPart(const FString& T, int32 From, int32 To)
+	{
+		const int32 Length = To - From;
+		if (Length < 1 || Length >= 32) return false;
+		const bool bAcronym = IsShortCaps(T, From, To);
+		if (!bAcronym && !IsLowerWord(T, From, To) && !IsPascalWord(T, From, To)) return false;
+		int32 First = From;
+		while (First < To && !IsDigit(T[First])) ++First;
+		if (To - First > 4) return false;
+		for (int32 Index = First; Index < To; ++Index)
+		{
+			if (!IsDigit(T[Index])) return false;
+		}
+		if (bAcronym && Length > 3)
+		{
+			bool bCapital = false;
+			bool bDigit = false;
+			for (int32 Index = From; Index < To; ++Index)
+			{
+				bCapital = bCapital || IsUpper(T[Index]);
+				bDigit = bDigit || IsDigit(T[Index]);
+			}
+			if (bCapital && bDigit) return false;
+		}
+		return true;
+	}
+
+	/** Made of words: split on '_' or '-', every part is empty or a word part. */
+	bool IsWords(const FString& T, int32 From, int32 To)
 	{
 		int32 PartStart = From;
 		for (int32 Index = From; Index <= To; ++Index)
@@ -495,7 +802,7 @@ namespace
 			{
 				continue;
 			}
-			if (!IsLowerWord(T, PartStart, Index) && !IsPascalWord(T, PartStart, Index) && !IsShortCaps(T, PartStart, Index))
+			if (Index > PartStart && !IsWordPart(T, PartStart, Index))
 			{
 				return false;
 			}
@@ -505,12 +812,110 @@ namespace
 	}
 
 	/**
-	 * A run with a '/' whose every piece is empty or a path word under 32
-	 * characters: a file path, kept. Anything else with a '/' may be a
-	 * secret and is not.
+	 * A path piece's words: as IsWords, but no part may be empty (no doubled,
+	 * leading or trailing '_' or '-'), as in contract version 6.
+	 */
+	bool IsPathWords(const FString& T, int32 From, int32 To)
+	{
+		int32 PartStart = From;
+		for (int32 Index = From; Index <= To; ++Index)
+		{
+			if (Index < To && !Is(T[Index], '_') && !Is(T[Index], '-'))
+			{
+				continue;
+			}
+			if (!IsWordPart(T, PartStart, Index))
+			{
+				return false;
+			}
+			PartStart = Index + 1;
+		}
+		return true;
+	}
+
+	/** U+0300-036F, U+1AB0-1AFF, U+1DC0-1DFF, U+20D0-20FF, U+FE20-FE2F. */
+	bool IsCombiningMark(uint32 Point)
+	{
+		return (Point >= 0x0300 && Point <= 0x036F) || (Point >= 0x1AB0 && Point <= 0x1AFF) || (Point >= 0x1DC0 && Point <= 0x1DFF)
+			|| (Point >= 0x20D0 && Point <= 0x20FF) || (Point >= 0xFE20 && Point <= 0xFE2F);
+	}
+
+	/**
+	 * True when the code point at Index is a combining mark. TCHAR is one
+	 * UTF-16 or UTF-32 unit in the engine, where every listed mark is one
+	 * unit; a one byte TCHAR (the host check) holds UTF-8, decoded here.
+	 */
+	bool IsCombiningMarkAt(const FString& T, int32 Index)
+	{
+		if (Index >= T.Len()) return false;
+		if constexpr (sizeof(TCHAR) == 1)
+		{
+			const uint32 B0 = Code(T[Index]) & 0xFF;
+			if (B0 >= 0xC0 && B0 < 0xE0 && Index + 1 < T.Len())
+			{
+				return IsCombiningMark(((B0 & 0x1F) << 6) | (Code(T[Index + 1]) & 0x3F));
+			}
+			if (B0 >= 0xE0 && B0 < 0xF0 && Index + 2 < T.Len())
+			{
+				return IsCombiningMark(((B0 & 0x0F) << 12) | ((Code(T[Index + 1]) & 0x3F) << 6) | (Code(T[Index + 2]) & 0x3F));
+			}
+			return false;
+		}
+		else
+		{
+			return IsCombiningMark(Code(T[Index]));
+		}
+	}
+
+	/** '(' at Index, not followed by a combining mark (which fails closed). */
+	bool IsCallAt(const FString& T, int32 Index)
+	{
+		return Index < T.Len() && Is(T[Index], '(') && !IsCombiningMarkAt(T, Index + 1);
+	}
+
+	/**
+	 * A name: no digit and no '/', made of words, and reads as code: the text
+	 * after starts with '(' or " (", or the text before ends with '.' or is
+	 * "::". Quotes are not context.
+	 */
+	bool IsNameRun(const FString& T, int32 From, int32 To)
+	{
+		for (int32 Index = From; Index < To; ++Index)
+		{
+			if (IsDigit(T[Index]) || Is(T[Index], '/')) return false;
+		}
+		if (!IsWords(T, From, To)) return false;
+		const bool bCall = IsCallAt(T, To) || (To < T.Len() && Is(T[To], ' ') && IsCallAt(T, To + 1));
+		const bool bMember = (From >= 1 && Is(T[From - 1], '.')) || (From >= 2 && Is(T[From - 2], ':') && Is(T[From - 1], ':'));
+		return bCall || bMember;
+	}
+
+	/**
+	 * ^\.[A-Za-z0-9]{1,6}(?![A-Za-z0-9+/=_-]) at At: a dot, 1 to 6 letters or
+	 * digits, then the end or a character outside the run alphabet. Reads at
+	 * most 8 characters.
+	 */
+	bool IsExtensionAt(const FString& T, int32 At)
+	{
+		if (At >= T.Len() || !Is(T[At], '.')) return false;
+		int32 Count = 0;
+		while (At + 1 + Count < T.Len() && IsAlnum(T[At + 1 + Count]))
+		{
+			if (++Count > 6) return false;
+		}
+		if (Count == 0) return false;
+		const int32 Next = At + 1 + Count;
+		return Next >= T.Len() || !IsLongRunChar(T[Next]);
+	}
+
+	/**
+	 * A path: a '/', every '/' piece empty or under 32 characters and made
+	 * of words with no empty part, and either a leading '/' (absolute, res://, user://, C:/) or
+	 * an extension right after the run. Nothing else is evidence.
 	 */
 	bool IsPathRun(const FString& T, int32 From, int32 To)
 	{
+		if (!Is(T[From], '/') && !IsExtensionAt(T, To)) return false;
 		bool bSlash = false;
 		int32 PieceStart = From;
 		for (int32 Index = From; Index <= To; ++Index)
@@ -522,7 +927,7 @@ namespace
 			bSlash = bSlash || Index < To;
 			const int32 Length = Index - PieceStart;
 			if (Length >= 32) return false;
-			if (Length > 0 && !IsPathWord(T, PieceStart, Index))
+			if (Length > 0 && !IsPathWords(T, PieceStart, Index))
 			{
 				return false;
 			}
@@ -531,7 +936,7 @@ namespace
 		return bSlash;
 	}
 
-	/** 32 or more of [A-Za-z0-9+/=_-] with a digit in the run, unless it is a path. */
+	/** Each run of 32 or more run characters is kept as a name or a path, otherwise [token]. */
 	FString ScrubLongRuns(const FString& Text)
 	{
 		FString Out;
@@ -546,7 +951,7 @@ namespace
 			}
 			const int32 Start = Index;
 			while (Index < Text.Len() && IsLongRunChar(Text[Index])) ++Index;
-			if (Index - Start >= 32 && HasDigit(Text, Start, Index) && !IsPathRun(Text, Start, Index))
+			if (Index - Start >= 32 && !IsNameRun(Text, Start, Index) && !IsPathRun(Text, Start, Index))
 			{
 				Out += TEXT("[token]");
 				continue;
@@ -573,7 +978,10 @@ namespace RavensightErrors
 		Out = ScrubHomes(Out);
 		Out = ScrubIpv4(Out);
 		Out = ScrubIpv6(Out);
-		return ScrubLongRuns(Out);
+		Out = ScrubLongRuns(Out);
+		Out = ScrubGluedEmails(Out);
+		Out = ScrubIpv6Mapped(Out);
+		return ScrubUrlsLast(Out);
 	}
 
 	FString Template(const FString& Message)
@@ -955,8 +1363,8 @@ bool FRavensightErrorPipeline::OnLine(ERavensightLogLevel Level, const FString& 
 	}
 
 	FRavensightCapturedError Error;
-	// The contract's engine log error is a warning; Fatal is critical.
-	Error.Severity = Level == ERavensightLogLevel::Fatal ? TEXT("critical") : TEXT("warning");
+	// A log line at Error is an error (contract version 7, Godot's mapping); Fatal is critical.
+	Error.Severity = Level == ERavensightLogLevel::Fatal ? TEXT("critical") : TEXT("error");
 	Error.Message = RavensightErrors::OneLine(Text);
 	Error.Source = RavensightErrors::SourceLog;
 	Error.ErrorType = Category;

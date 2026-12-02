@@ -15,6 +15,19 @@ Publishing, tags, marketplace submission and deployments remain held pending
 owner approval. Older README test counts describe their earlier branch runs;
 this file records the combined candidate.
 
+## 0.7.0 scrub contract version 8 (November 29, 2026; shipped in 0.7.0 with sampled positions and the upload host check)
+
+Branch `feat/r16-scrub8`. The fixture is version 8 (132 cases, 51 timing cases).
+On the version 7 code at least 18 cases failed (URLs after `_` or a digit, nested
+userinfo, a query after a URL with no letter scheme, Unicode spaces, IPv6
+forms ending in an IPv4 address or after extra colons) and at least 7 timing
+cases took over 3 seconds (`a.`, `x@a.1`, `a-`, `a+`, `eyJa.`, `eyJ-`,
+`-eyJ`; the run was stopped at 400 s). All pass now and a second scrub of
+each changes nothing. `Tools/host-check/run.sh`: 175 cases, 0 failed, on
+macOS arm64 with a plain C++17 compiler and one-byte TCHAR. Not run: an
+Unreal Editor build or the automation tests inside the editor (UTF-16
+TCHAR), Windows, a packaged game. Not tagged, pushed to GitHub or published.
+
 ## 0.3.1 remote configuration and experiments
 
 Validated locally with Unreal Engine 5.8.3 and Xcode 27 on October 17, 2026:
@@ -76,3 +89,81 @@ No pushes, tags, marketplace submissions, publishing or remote deployments were 
   for the next launch, the session's device fields, ads and attribution, and exposure.
 - Requests went through the fake transport; no live Ravensight service, packaged
   build or device was exercised. No push to GitHub, tag or publication.
+
+## 0.6.0: identify players who sign in (November 19, 2026)
+
+- Branch `feat/identify`, built to the platform's identify contract version 2.
+- Host check: **167 cases passed** (150 before), plus the 4 report hash cases.
+- Unreal Engine 5.8 Mac Development editor target of a scratch host project,
+  built with `-WarningsAsErrors` (UnrealHeaderTool included) from commit
+  26e6c2a: passed. Full `Ravensight` automation run: **218 passed** (201 clean,
+  17 with expected warnings), 0 failed, 0 not run, among them the 17
+  engine-free identify cases and 8 subsystem identify cases.
+- Fake transport only: no live Ravensight service, packaged game or device
+  was used. Nothing was published, tagged or deployed.
+
+### Campaign links (same 0.6.0)
+
+- Branch `feat/campaign-link`, on `feat/identify` at 1abf2e8, built to the
+  campaign link contract (the JS SDK is the reference). Native only: Unreal
+  has no web build, so the game passes the id with `SetCampaignLink`.
+- Host check: **173 cases passed** (170 before), plus the 4 report hash
+  cases. The 3 new cases run 36 vectors: the id check and `rs_link` read from
+  query strings and whole addresses.
+- Unreal Engine 5.8 Mac Development editor target of a scratch host project,
+  built with `-WarningsAsErrors` (UnrealHeaderTool included) from commit
+  21faa33: passed. Full `Ravensight` automation run: **234 passed** (215
+  clean, 19 with expected warnings), 0 failed, 0 not run, among them the 3
+  engine-free campaign link cases and 10 subsystem campaign link cases (once
+  per session, lower case, kept after a failed or token-less answer, a link
+  set while the session is on the wire, opt in, opt out, no key, a Playtest
+  run, nothing saved).
+- Fake transport only: no live Ravensight service, packaged game or device
+  was used. Nothing was published, tagged or deployed.
+
+### Release (November 21, 2026)
+
+- Identify, campaign links, the Mac Shipping network note and the device
+  model fix (`device.model` without the make) together on main at ffe9ef1.
+- Host check: **174 cases passed**, plus the 4 report hash cases.
+- Unreal Engine 5.8 Mac Development editor target of a scratch host project,
+  built with `-WarningsAsErrors` (UnrealHeaderTool included) from this
+  release tree: passed. Full `Ravensight` automation run: **235 passed** (219
+  clean, 16 with expected warnings), 0 failed, 0 not run, the device model
+  case among them.
+- Fake transport only: no live Ravensight service, packaged game or device
+  was used.
+
+## 0.7.0: sampled positions for Level heatmaps (November 29, 2026)
+
+Branch `feat/r16-heat`, on main at a630edd (0.6.1), built to the Level
+heatmaps contract, phase 3 (the JS SDK 0.13.0 is the reference, except that
+1 second is off here, as the server never answers it). Checked with Unreal
+Engine 5.8 and Xcode 27.2 on an Apple silicon Mac, in a scratch host project
+with the plugin copied under `Plugins/`:
+
+- `Build.sh HostGameEditor Mac Development` with warnings and shadowed
+  variables as errors: UHT and the build passed with no warnings, the
+  Blueprint delegate form (`FRavensightPositionDelegate`, out parameters)
+  included.
+- `UnrealEditor-Cmd ... Automation RunTests Ravensight`: 260 tests, 260
+  passed (237 clean, 23 with expected warnings), 0 failed. 25 of them are
+  new: 10 in `Ravensight.Positions` (engine free) and 15 in
+  `Ravensight.Subsystem.sampled positions` (off by default, on from the
+  settings and the session answer, a new interval restarts the timer and 0
+  stops it, 1 and every other value is off, the 3,600 cap and its reset in a
+  new session, before an Opt In yes, an opt-out, no key, the game's switch,
+  tracking off on the server, the app in the background, an unset answer, a
+  bad position and a gone Blueprint delegate (each warns once), stop and
+  shutdown, and the event name and data exactly).
+- The automatic error capture case that still expected `rs_severity`
+  `warning` for an `Error` line now expects `error`, the 0.6.1 behaviour; it
+  failed on 0.6.1 main before this change.
+- `RunUAT.sh BuildPlugin -TargetPlatforms=Mac`: succeeded for the editor and
+  the game in Development and Shipping, arm64 and x64.
+- `bash Tools/host-check/run.sh`: 184 cases, 0 failed.
+
+Not run: iOS and Android targets (the platforms are not installed), a
+packaged game, a device, or any live Ravensight service. A C++ getter cannot
+throw in an Unreal build (exceptions are off), so the "throwing getter" case
+is the unbound Blueprint delegate instead.

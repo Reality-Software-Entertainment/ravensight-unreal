@@ -7,12 +7,15 @@
 #include "Engine/TimerHandle.h"
 #include "Interfaces/IHttpRequest.h"
 #include "RavensightErrorCapture.h"
+#include "RavensightIdentify.h"
+#include "RavensightPositions.h"
 #include "RavensightProtocol.h"
 #include "RavensightQueue.h"
 #include "RavensightQueueFile.h"
 #include "RavensightSettings.h"
 #include "RavensightTypedEvents.h"
 #include "Subsystems/GameInstanceSubsystem.h"
+#include "Templates/Function.h"
 #include "RavensightSubsystem.generated.h"
 
 class FJsonObject;
@@ -30,6 +33,13 @@ struct FRavensightPreparedReport
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_FourParams(FRavensightReportResult, const FString&, Handle, const FString&, Status, const FString&, ReportId, const FString&, Error);
 
 DECLARE_LOG_CATEGORY_EXTERN(LogRavensight, Log, All);
+
+/**
+ * The Blueprint form of a position getter for SamplePositionsWithDelegate.
+ * Fill X, Y (the game's units) and Level and return true, or return false
+ * when there is nothing to sample (a menu, a cutscene).
+ */
+DECLARE_DYNAMIC_DELEGATE_RetVal_ThreeParams(bool, FRavensightPositionDelegate, double&, X, double&, Y, FString&, Level);
 
 /** Fired once a session token has been issued and events can go out. */
 DECLARE_DYNAMIC_MULTICAST_DELEGATE(FRavensightSessionReady);
@@ -175,6 +185,57 @@ public:
 	FString ResetDeviceId();
 
 	/**
+	 * Links this device to your game's own account id after the player signs
+	 * in, so one person on two devices, or before and after sign-in, counts as
+	 * one player. Only a salted hash of the id is sent, once per session with
+	 * the session token; the raw id is never sent or saved. Returns false, with
+	 * one warning, and changes nothing for an empty id, one over 256 UTF-8
+	 * bytes, or one containing '@' (emails and handles). Used exactly as given.
+	 * Signing in as another account calls ResetIdentity first. Callable before
+	 * Init; without a key, or before consent, the id waits in memory.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "Ravensight|Identity")
+	bool Identify(const FString& AccountId);
+
+	/**
+	 * For sign-out: forgets the saved identity and switches to a fresh device
+	 * id exactly as ResetDeviceId does, so the next player on this device is
+	 * not linked to the account. Sends nothing. With nothing saved or waiting
+	 * it does nothing.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "Ravensight|Identity")
+	void ResetIdentity();
+
+	/** True while an identity is saved, or an Identify waits for the session. The account id itself can never be read back. */
+	UFUNCTION(BlueprintPure, Category = "Ravensight|Identity")
+	bool IsIdentified() const;
+
+	/**
+	 * Sends a Ravensight campaign link id with the next session the SDK
+	 * opens, so the Campaign links page counts this player and session for
+	 * that link. Call it from the deep link, universal link, App Link or
+	 * install referrer handler you already have, with the rs_link value of
+	 * the incoming address (CampaignLinkFromUrl reads it). Returns true when
+	 * the id is 24 hex characters (any case; sent lower case) and now waits
+	 * for a session, replacing any earlier one; false, changing nothing,
+	 * otherwise. Best called before the first session; a later call goes with
+	 * the next session the SDK opens. Never saved. Without a key, or before
+	 * consent, it waits in memory; a Playtest run never sends it. Callable
+	 * before Init.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "Ravensight|Campaign Links")
+	bool SetCampaignLink(const FString& LinkId);
+
+	/**
+	 * The campaign link id (rs_link) in an incoming address, such as a deep
+	 * link, universal link or App Link, or in a query string such as an
+	 * install referrer: lower cased, or empty when there is none or it is not
+	 * a link id. Pass the result to SetCampaignLink.
+	 */
+	UFUNCTION(BlueprintPure, Category = "Ravensight|Campaign Links")
+	static FString CampaignLinkFromUrl(const FString& Url);
+
+	/**
 	 * Marks this run as a Ravensight Playtest run. Call it before Init (turn
 	 * Auto Initialize off), for platforms where the runner cannot set
 	 * environment variables or a command line. Desktop builds read
@@ -263,6 +324,53 @@ public:
 
 	/** The engine-free capture state, for tests and debug overlays. */
 	const FRavensightErrorPipeline& GetErrorPipeline() const { return ErrorPipeline; }
+
+	// --- Sampled positions (Level heatmaps) ------------------------------
+
+	/**
+	 * Samples where the player is, at the interval the studio sets in the
+	 * game's settings (positionSampling on the settings and session answers;
+	 * absent or 0 is off, so nothing is sent until it is turned on). The
+	 * getter runs on the game thread, from the core ticker, once per
+	 * interval, and returns the position or an unset TOptional when there is
+	 * nothing to sample. Each sample is one rs_position event with rs_kind
+	 * position, rs_x, rs_y and level, queued like any other event, so
+	 * consent and batching apply. At most 3,600 a session; none without a
+	 * key or consent, while tracking is off, or while the app is in the
+	 * background. A position with X or Y not finite, or no level name, is
+	 * not sent and logs one warning. Calling it again replaces the getter.
+	 * Returns false for an unset getter or once the subsystem is shutting down.
+	 */
+	bool SamplePositions(TFunction<TOptional<FRavensightPosition>()> GetPosition);
+
+	/**
+	 * The Blueprint form of SamplePositions. An unbound delegate (its object
+	 * gone) sends nothing and logs one warning.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "Ravensight|Heatmaps", meta = (DisplayName = "Sample Positions"))
+	bool SamplePositionsWithDelegate(FRavensightPositionDelegate GetPosition);
+
+	/** Stops sampling positions. Safe to call at any time. */
+	UFUNCTION(BlueprintCallable, Category = "Ravensight|Heatmaps")
+	void StopSamplingPositions();
+
+	/** True while a getter is set and the server's interval is on. */
+	UFUNCTION(BlueprintPure, Category = "Ravensight|Heatmaps")
+	bool IsSamplingPositions() const;
+
+	/** The interval the server gave, in seconds; 0 is off. */
+	UFUNCTION(BlueprintPure, Category = "Ravensight|Heatmaps")
+	int32 GetPositionSampleInterval() const;
+
+	/**
+	 * One step of the sampling timer at NowSeconds (FPlatformTime::Seconds).
+	 * The core ticker calls it; it is public so a game or a test can drive it
+	 * from its own tick. Game thread only. True when a sample was queued.
+	 */
+	bool TickPositionSampling(double NowSeconds);
+
+	/** The engine-free sampling state, for tests and debug overlays. */
+	const FRavensightPositionSampler& GetPositionSampler() const { return PositionSampler; }
 
 	/** Sends queued events now, ignoring the retry window. */
 	UFUNCTION(BlueprintCallable, Category = "Ravensight")
@@ -432,7 +540,7 @@ public:
 	/** Accepts a bare host or a full /api/v1 base and always returns the versioned base. */
 	static FString NormalizeApiUrl(const FString& InUrl);
 
-	/** The plugin version, "0.5.0". */
+	/** The plugin version, "0.7.0". */
 	static FString GetSdkVersion() { return RavensightVersion::Sdk; }
 
 private:
@@ -496,6 +604,16 @@ private:
 	/** Reads errorCapture { enabled, trail } from a settings or session answer. Absent means on. */
 	void ApplyErrorCaptureAnswer(const TSharedPtr<FJsonObject>& Answer);
 
+	/** Reads positionSampling { intervalSeconds } from a settings or session answer. Absent or unknown is off. */
+	void ApplyPositionSamplingAnswer(const TSharedPtr<FJsonObject>& Answer);
+
+	/** Adds or removes the core ticker to match the sampler. */
+	void SyncPositionTicker();
+	bool OnPositionTick(float DeltaTime);
+
+	/** Calls the getter and queues one sample. Never crashes on a bad answer. */
+	bool SamplePositionNow();
+
 	/** Moves what the hooks saw through the caps into the queue. Game thread. */
 	void DrainErrors();
 	bool OnErrorTick(float DeltaTime);
@@ -514,7 +632,8 @@ private:
 	void AfterSettingsChecked();
 
 	void EnsureSession(bool bExplicit = false);
-	void HandleSessionResponse(FHttpRequestPtr Request, FHttpResponsePtr Response, bool bConnectedSuccessfully, int32 Generation);
+	/** SentCampaignLink: the campaignLink this session request carried, empty when none. */
+	void HandleSessionResponse(FHttpRequestPtr Request, FHttpResponsePtr Response, bool bConnectedSuccessfully, int32 Generation, FString SentCampaignLink);
 
 	void FlushInternal(bool bForce, bool bExplicit = false);
 	void SendBatch(const TArray<FRavensightEvent>& Batch);
@@ -541,6 +660,17 @@ private:
 	void PersistQueueSoon();
 	void PersistQueueNow();
 	void AdoptSessionAnswer(const TSharedPtr<FJsonObject>& Parsed);
+
+	// --- Identify (docs/identify/CONTRACT.md) ------------------------------
+	/** A key, consent and not switched off: an identity may be saved and sent. */
+	bool MayStoreIdentity() const;
+	/** At Init: reads the saved identity, or deletes it while the player is opted out. */
+	void AdoptSavedIdentity();
+	/** Applies what FRavensightIdentity asked for: delete, fresh device, save, send. */
+	void ApplyIdentityEffects(const FRavensightIdentityEffects& Effects);
+	/** One POST /identify for the open session, when one is due. */
+	void SendIdentify();
+	void HandleIdentifyResponse(FHttpRequestPtr Request, FHttpResponsePtr Response, bool bConnectedSuccessfully, int32 Generation, FString SessionToken);
 	TSharedRef<FJsonObject> DeviceFields() const;
 	static int64 NowMs();
 
@@ -695,6 +825,17 @@ private:
 	 */
 	int32 QueueGeneration = 0;
 
+	/** Identify: the raw account id lives only in here, in memory, until it is hashed. */
+	FRavensightIdentity Identity;
+	bool bIdentifyBugLogged = false;
+
+	/**
+	 * The campaign link id waiting for the next session, lower case; empty
+	 * when none. Memory only. Cleared only when POST /session answers 201
+	 * with a token for a request that carried it.
+	 */
+	FString PendingCampaignLink;
+
 	/** iOS: a background task is running for the background flush. */
 	bool bBackgroundTaskActive = false;
 
@@ -719,6 +860,15 @@ private:
 	bool bErrorPipelineStarted = false;
 	TSharedPtr<FRavensightLogCapture> LogCapture;
 	FTSTicker::FDelegateHandle ErrorTickerHandle;
+
+	/** Sampled positions: the game's getter (C++ or Blueprint), the engine-free state and the ticker. */
+	TFunction<TOptional<FRavensightPosition>()> PositionGetter;
+	FRavensightPositionDelegate PositionDelegate;
+	FRavensightPositionSampler PositionSampler;
+	FTSTicker::FDelegateHandle PositionTickerHandle;
+
+	/** True between ApplicationWillEnterBackground and ApplicationHasEnteredForeground, on every platform. */
+	bool bAppInBackground = false;
 
 	/** Milliseconds from process start to Init, or 0 when unknown. */
 	double BootMs = 0.0;

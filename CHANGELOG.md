@@ -15,6 +15,147 @@ All notable changes to this plugin are documented here.
   events. Built and run in a sandboxed Mac Shipping build on Unreal Engine
   5.8.3.
 
+- Playtest pause hook. `URavensightPlaytestTimeSubsystem` starts only when the Ravensight playtest runner launches a Windows, macOS or Linux game with `RAVENSIGHT_PLAYTEST_CONTROL`, `RAVENSIGHT_PLAYTEST_TOKEN` and `RAVENSIGHT_PLAYTEST_RUN_ID`. It connects to the runner on 127.0.0.1, runs a mutual challenge and response keyed by the per launch secret (the secret is never sent, and nothing is obeyed before the runner proves it), and accepts `pause`, `resume`, `time_scale` (above 0, at most 1), `advance` and `state` through `SetGamePaused` and `SetGlobalTimeDilation`, or the game's own `OnPlaytestTimeScale`. A pause resumes by itself after its timeout (30 seconds by default) and at once when the runner goes away. Off in the editor, every player's build, mobile and consoles, and with `bEnabled = false`. The protocol is `Private/RavensightPlaytestCore.h`, standard C++ checked by the host check against the shared vectors. The module now also depends on `Sockets` and `Networking`. Sends nothing to Ravensight.
+- A pause that times out, or a runner that goes away, now always ends the pause, even when `OnPlaytestTimeScale` refuses the running scale. The `auto_resumed` notice says `handler_refused`, and the next pause asks the handler again. The hello's `pause_mode`, `unscaled_time` and `capabilities` come from `RavensightPlaytest::HelloMode`, checked against the shared vectors.
+- Playtest 3D view (pause hook contract section 9). The hook offers `view3d` and answers `state` with `view3d: true` from the first player's `PlayerCameraManager` (location, rotation, an overlap on the camera channel at the near clip distance for a camera inside geometry), the controlled pawn (`UCharacterMovementComponent::IsMovingOnGround`, its velocity, and a short sweep of its shape along its movement input for a wall) and the bounds of the static colliding actors (at most 4,096, read once per level change), converted to metres with Y up, so the runner finds a player stuck or fallen out of the world, a camera inside a wall or upside down, and moves that get nowhere. `OnPlaytestView3d` answers it instead (an `FRavensightView3d` in Unreal units); `bView3dEnabled = false` offers none. Capped at 4,096 bytes, no NaN ever sent, read only by the local runner. The encoder is `RavensightPlaytest::EncodeView3d` in `Private/RavensightPlaytestCore.h`, checked by the host check against the shared vectors.
+- The game challenge now takes its 32 random bytes from the engine's PlatformCrypto plugin (`FEncryptionContext::CreateRandomBytes`) instead of `std::random_device`, whose randomness the C++ standard does not promise. The plugin now enables PlatformCrypto, and on Windows, macOS and Linux the module depends on it; if it gives no bytes, the pause hook stays off.
+
+## [0.7.0] - 2026-11-29
+
+Sampled positions for Level heatmaps.
+
+### Added
+
+* `SamplePositions(TFunction<TOptional<FRavensightPosition>()>)`, its
+  Blueprint form **Sample Positions** (`SamplePositionsWithDelegate`),
+  `StopSamplingPositions()`, `IsSamplingPositions()` and
+  `GetPositionSampleInterval()`. The getter runs on the game thread from
+  the core ticker and returns X and Y in the game's units and the level
+  name, or nothing when there is nothing to sample.
+* The plugin reads `positionSampling.intervalSeconds` from the settings and
+  session answers. Only 2, 5, 10, 30 and 60 turn sampling on; absent, 0, 1
+  or anything else is off, so nothing is sent until the studio turns it on.
+  A new interval restarts the timer and 0 stops it.
+* Each sample is one `rs_position` event with `rs_kind` `position`, `rs_x`,
+  `rs_y` and `level`, queued like any other event, so consent and batching
+  apply. At most 3,600 samples a session, counted again when a new session
+  opens; none without a key, without consent, while tracking is off or
+  while the app is in the background. A position that is not usable, or a
+  Blueprint getter whose object is gone, sends nothing and warns once.
+* `RavensightTyped::BuildPosition`: `position` is a known `rs_kind`.
+  The engine-free `RavensightPositions.h` holds the rules and the sampler,
+  checked by the host check and a new `Ravensight.Positions` spec.
+
+Error capture scrub contract version 8.
+
+### Fixed
+
+* A URL loses its query and fragment wherever it sits: after the other
+  rules, a last pass takes the scheme as the whole word before `://`, so
+  `1.https://`, `9https://`, `x_https://`, a scheme joined to a letter
+  outside ASCII and a placeholder before `://` count too. A URL nested in
+  another URL's path loses its `user:password@`.
+* IPv6 short forms that end in an IPv4 address (`::ffff:1.2.3.4`,
+  `::1.2.3.4`) and runs of colons before an address (`::::1`) become one
+  `[ip]`, and a full eight-group address is `[ip]` with or without a
+  digit. The IPv6 rules now follow the server's matching.
+* An email address glued to the end of one already scrubbed
+  (`a@b.com+c@d.com`) becomes `[email]` too, as on the server. The email
+  rule itself now matches version 7's exactly: an address never starts
+  right after another one.
+* Whitespace is the server's: a no-break space or an ideographic space ends
+  a URL query, and `Bearer` followed by a no-break space is still a token.
+* Every scrub rule is linear: a long line of `a.`, `a-`, `eyJ-` or similar
+  text no longer takes seconds (the URL and JWT rules rescanned a run from
+  every start).
+* `Source/Ravensight/Private/Tests/Fixtures/scrub-vectors.json` is version
+  8 (132 cases), and the spec runs its 51 timing cases: 100,000 characters
+  each, scrubbed inside the 3 second limit. The generator writes them to
+  `RavensightScrubTiming.inl` and now writes characters outside the BMP.
+
+### Changed
+
+* Screenshot uploads only go to Ravensight's own file host (or today's
+  storage host until the switch), and are refused before sending
+  otherwise, with the existing `invalid_upload` error. The check is the
+  shared upload host check, version 1: an exact `https://` address with a
+  plain host name, no user name, port, fragment, backslash, space or
+  letter outside ASCII. It runs every shared case in the editor and in the
+  engine-free host check.
+* Uploads never follow a redirect on purpose: any answer outside 2xx is
+  `upload_failed`. The engine's HTTP module follows redirects by itself on
+  every platform with no per-request switch, so an upload that the module
+  reports ended at another address is also `upload_failed` and is never
+  finalized (Unreal Engine 5.4 or newer).
+
+## [0.6.1] - 2026-11-28
+
+Error capture contract version 7.
+
+### Fixed
+
+* Device scrubbing closes two gaps. A run of 32 or more key like
+  characters with no digit (a mixed-case or base64 secret, or words joined
+  by `_` or `-`) is now `[token]` unless it is a code name made of ordinary
+  words: followed by `(` or ` (`, or right after `.` or `::`. A run with
+  slashes is kept as a path only when it starts with `/` or is followed by
+  a real file extension (a dot and 1 to 6 letters or digits), and only when
+  every piece is made of ordinary words, so a secret shaped like a path is
+  now `[token]`. Every word is under 32 characters and holds at most one
+  number of up to 4 digits, at its end; a capital and digit acronym is at
+  most 3 characters (`UE5`). A bare name outside a call or member, a word of
+  32 or more characters and a relative folder with no extension are now
+  scrubbed too. A path piece may not have doubled, leading or trailing `_` or `-`.
+  A `(` followed by a combining mark is not a call, so the name before it
+  is scrubbed. A Windows home folder right after a digit (`1C:\Users\ann`)
+  is now `~` too, and the scrub rules run in the server's order, long runs
+  last. The shared scrub vectors are version 7 (70 cases).
+* A URL loses its `user:password@` up to the last `@` before the path
+  (`https://user:pa@ss@host` keeps only the host), and an empty home folder
+  name (`C:\Users\/...`) becomes `~` too, as on the server.
+* A `UE_LOG` line at `Error` and a failed `ensure` are now sent with
+  `rs_severity` `error`, matching the Godot SDK and the contract; 0.6.0 and
+  earlier sent `warning`. `Fatal` stays `critical`.
+
+## [0.6.0] - 2026-11-21
+
+Implements the Ravensight identify contract (version 2). Needs a Ravensight
+server whose session answer carries `identify.salt` and that offers
+`POST /api/v1/identify`; against an older server identify does nothing.
+
+### Added
+
+* `URavensightSubsystem::Identify(AccountId)`, `ResetIdentity()` and
+  `IsIdentified()`, Blueprint callable under Ravensight | Identity. The id
+  is checked on the device (not empty, at most 256 UTF-8 bytes, no `@`,
+  never trimmed; `Identify` returns false with one warning otherwise) and
+  only its HMAC-SHA256 with the game's salt is sent, once per session, with
+  the session token. The salt and hash are saved under `[Ravensight]
+  Identity`; the raw id is held in memory only until the salt is known.
+* A different salt deletes the saved identity, a session answer with no
+  salt drops a held id for the launch, signing in as another account resets
+  first, and opt-out and consent withdrawn forget it. `SetEnabled(false)`
+  keeps it. A Playtest run keeps it in memory and sends nothing.
+* `RavensightIdentify.h`: the engine-free checks, hash and state machine,
+  run by the host check against the contract's binding vectors
+  (`Tests/Fixtures/identify-vectors.json`, generated into
+  `RavensightIdentifyVectors.inl` by `Tools/identify-vectors/generate.py`).
+* Campaign links: `URavensightSubsystem::SetCampaignLink(LinkId)` and the
+  static `CampaignLinkFromUrl(Url)`, Blueprint callable under Ravensight |
+  Campaign Links. The id from a deep link, App Link or install referrer the
+  game handles goes once, as `campaignLink` on the next `POST /session`.
+  Only a 24 character hex id is taken, sent lower case. It is never saved,
+  only a session the server opens clears it, a Playtest run never sends
+  it, and consent applies as to everything else. `RavensightCampaignLink.h`
+  holds the engine-free parsing, run by the host check.
+
+### Changed
+
+* `device.model` is the model part of `GetDeviceMakeAndModel`'s
+  `make|model[|chipset]`, so a Mac sends `Apple M4 Pro` instead of
+  `Apple|Apple M4 Pro`, iOS sends `iPhone15,2` and Android sends `Build.MODEL`,
+  the same text as the native iOS and Android SDKs.
+
 ## [0.5.0] - 2026-11-06
 
 Follows the platform's SDK delivery, ads and attribution, exposure and device

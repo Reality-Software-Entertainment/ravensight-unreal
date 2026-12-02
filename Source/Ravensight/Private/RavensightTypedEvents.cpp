@@ -151,6 +151,17 @@ namespace RavensightTyped
 		return Event;
 	}
 
+	FRavensightTypedEvent BuildPosition(double X, double Y, const FString& Level)
+	{
+		FRavensightTypedEvent Event;
+		Event.Name = TEXT("rs_position");
+		Str(Event, TEXT("rs_kind"), TEXT("position"));
+		Num(Event, TEXT("rs_x"), X);
+		Num(Event, TEXT("rs_y"), Y);
+		Str(Event, TEXT("level"), Level);
+		return Event;
+	}
+
 	FRavensightTypedEvent BuildHealth(
 		double FpsMedian, double FpsP10,
 		bool bHasMemory, double MemoryMb, bool bHasBoot, double BootMs)

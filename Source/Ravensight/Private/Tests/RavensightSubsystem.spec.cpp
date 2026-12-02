@@ -40,6 +40,10 @@
 #include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
 #include "RavensightLogCapture.h"
+#include "RavensightPositions.h"
+#include "HAL/PlatformTime.h"
+#include "Misc/CoreDelegates.h"
+#include "UObject/UObjectGlobals.h"
 
 namespace
 {
@@ -48,21 +52,60 @@ namespace
 	const TCHAR* const TrackingEnabledKey = TEXT("TrackingEnabled");
 	const TCHAR* const DeviceIdKey = TEXT("DeviceId");
 	const TCHAR* const OptInKey = TEXT("OptIn");
+	const TCHAR* const IdentityKey = TEXT("Identity");
+
+	/** The identify vectors' test salt and the wire of account "12345" under it. */
+	const TCHAR* const IdentifySalt = TEXT("a3f1c9e07b2d48c6915e2f7a0d4b8c3e6f1a9d2c7e5b0f4a8d3c6e9b1f2a7d40");
+	const TCHAR* const IdentifyWire12345 = TEXT("90728679b55680f484c23b06f119e6c3e91f74b51c8b39bda4541cec8b05ae50");
+
+	/** Every POST /identify among Requests, in order. */
+	TArray<FHttpRequestPtr> IdentifyRequests(const TArray<FHttpRequestPtr>& All)
+	{
+		TArray<FHttpRequestPtr> Found;
+		for (const FHttpRequestPtr& Request : All)
+		{
+			if (Request->GetURL().EndsWith(TEXT("/api/v1/identify")))
+			{
+				Found.Add(Request);
+			}
+		}
+		return Found;
+	}
+
+	/** A campaign link id, and the same id in upper case as a game might pass it. */
+	const TCHAR* const LinkId = TEXT("64b0000000000000000000a1");
+	const TCHAR* const LinkIdUpper = TEXT("64B0000000000000000000A1");
+	const TCHAR* const OtherLinkId = TEXT("64b0000000000000000000b2");
+
+	/** Every POST /session among Requests, in order. */
+	TArray<FHttpRequestPtr> SessionRequests(const TArray<FHttpRequestPtr>& All)
+	{
+		TArray<FHttpRequestPtr> Found;
+		for (const FHttpRequestPtr& Request : All)
+		{
+			if (Request->GetURL().EndsWith(TEXT("/api/v1/session")))
+			{
+				Found.Add(Request);
+			}
+		}
+		return Found;
+	}
 
 	/** A canned answer, as the HTTP module would hand it to a completion delegate. */
 	class FRavensightFakeResponse final : public IHttpResponse
 	{
 	public:
-		FRavensightFakeResponse(int32 InCode, const FString& InBody)
+		FRavensightFakeResponse(int32 InCode, const FString& InBody, const FString& InEffectiveUrl = FString())
 			: Code(InCode)
 			, Body(InBody)
+			, EffectiveUrl(InEffectiveUrl)
 		{
 			const FTCHARToUTF8 Utf8(*Body);
 			Content.Append(reinterpret_cast<const uint8*>(Utf8.Get()), Utf8.Length());
 		}
 
 		virtual const FString& GetURL() const override { return Url; }
-		virtual const FString& GetEffectiveURL() const override { return Url; }
+		virtual const FString& GetEffectiveURL() const override { return EffectiveUrl; }
 		virtual EHttpRequestStatus::Type GetStatus() const override { return EHttpRequestStatus::Succeeded; }
 		virtual EHttpFailureReason GetFailureReason() const override { return EHttpFailureReason::None; }
 		virtual FString GetURLParameter(const FString& /*ParameterName*/) const override { return FString(); }
@@ -83,6 +126,7 @@ namespace
 		int32 Code = 0;
 		FString Body;
 		FString Url;
+		FString EffectiveUrl;
 		TArray<uint8> Content;
 	};
 
@@ -110,6 +154,19 @@ namespace
 		const TSharedRef<TJsonReader<TCHAR>> Reader = TJsonReaderFactory<TCHAR>::Create(BodyOf(Request));
 		FJsonSerializer::Deserialize(Reader, Object);
 		return Object;
+	}
+
+	/** The campaignLink of every POST /session among Requests, in order, "-" where one carries none. */
+	FString SentLinks(const TArray<FHttpRequestPtr>& All)
+	{
+		TArray<FString> Links;
+		for (const FHttpRequestPtr& Request : SessionRequests(All))
+		{
+			const TSharedPtr<FJsonObject> Body = JsonOf(Request);
+			FString Link;
+			Links.Add(Body.IsValid() && Body->TryGetStringField(TEXT("campaignLink"), Link) ? Link : FString(TEXT("-")));
+		}
+		return FString::Join(Links, TEXT(","));
 	}
 
 	/** The persisted queue files, removed before and after every case so no case reads another's queue. */
@@ -288,8 +345,8 @@ BEGIN_DEFINE_SPEC(
 	/** Shuts one game instance down, which deinitializes its subsystem, and destroys its world. */
 	void StopInstance(URavensightSubsystem* Subsystem);
 
-	/** Answers a recorded request as the server would. */
-	void Answer(const FHttpRequestPtr& Request, int32 Code, const FString& Body);
+	/** Answers a recorded request as the server would. EffectiveUrl, when set, is where the HTTP module says the request ended. */
+	void Answer(const FHttpRequestPtr& Request, int32 Code, const FString& Body, const FString& EffectiveUrl = FString());
 
 	/** Binds the listener to a subsystem's feedback and suggestion delegates. */
 	void Listen(URavensightSubsystem* Subsystem);
@@ -298,6 +355,16 @@ BEGIN_DEFINE_SPEC(
 
 	/** Accepts every batch sent so far, flushes, accepts again, and returns the data of every "error" event sent. */
 	TArray<TSharedPtr<FJsonObject>> FlushErrors(URavensightSubsystem* Subsystem);
+
+	/** As FlushErrors, for every event with this name. */
+	TArray<TSharedPtr<FJsonObject>> FlushNamed(URavensightSubsystem* Subsystem, const FString& Name);
+
+	/** Init, answers the settings check and the session with these bodies, and returns the subsystem. */
+	URavensightSubsystem* StartWith(const FString& SettingsBody, const FString& SessionBody);
+
+	/** Answers the batches in flight, then ResetDeviceId and a flush open a new session, answered with SessionBody. */
+	void OpenNewSession(URavensightSubsystem* Subsystem, const FString& SessionBody);
+	TSet<IHttpRequest*> AnsweredBatches;
 
 END_DEFINE_SPEC(FRavensightSubsystemSpec)
 
@@ -329,9 +396,9 @@ void FRavensightSubsystemSpec::StopInstance(URavensightSubsystem* Subsystem)
 	GameInstance->RemoveFromRoot();
 }
 
-void FRavensightSubsystemSpec::Answer(const FHttpRequestPtr& Request, int32 Code, const FString& Body)
+void FRavensightSubsystemSpec::Answer(const FHttpRequestPtr& Request, int32 Code, const FString& Body, const FString& EffectiveUrl)
 {
-	const FHttpResponsePtr Response = MakeShared<FRavensightFakeResponse>(Code, Body);
+	const FHttpResponsePtr Response = MakeShared<FRavensightFakeResponse>(Code, Body, EffectiveUrl);
 	Request->OnProcessRequestComplete().ExecuteIfBound(Request, Response, true);
 }
 
@@ -354,6 +421,66 @@ URavensightSubsystem* FRavensightSubsystemSpec::StartReady()
 		Answer(Requests.Last(), 201, TEXT("{\"token\":\"tok_spec\",\"expiresIn\":3600}"));
 	}
 	return Subsystem;
+}
+
+TArray<TSharedPtr<FJsonObject>> FRavensightSubsystemSpec::FlushNamed(URavensightSubsystem* Subsystem, const FString& Name)
+{
+	TArray<TSharedPtr<FJsonObject>> Found;
+	TSet<IHttpRequest*> Seen;
+	for (int32 Round = 0; Round < 3; ++Round)
+	{
+		for (const FHttpRequestPtr& Batch : Batches(Requests))
+		{
+			if (Seen.Contains(Batch.Get()))
+			{
+				continue;
+			}
+			Seen.Add(Batch.Get());
+			Found.Append(EventDataNamed(Batch, Name));
+			Answer(Batch, 202, TEXT("{\"accepted\":1}"));
+		}
+		Subsystem->Flush();
+	}
+	return Found;
+}
+
+URavensightSubsystem* FRavensightSubsystemSpec::StartWith(const FString& SettingsBody, const FString& SessionBody)
+{
+	URavensightSubsystem* Subsystem = StartInstance();
+	Subsystem->Init(SpecKey);
+	if (Requests.Num() >= 1 && Requests.Last()->GetURL().EndsWith(TEXT("/api/v1/settings")))
+	{
+		Answer(Requests.Last(), 200, SettingsBody);
+	}
+	if (Requests.Num() >= 1 && Requests.Last()->GetURL().EndsWith(TEXT("/api/v1/session")))
+	{
+		Answer(Requests.Last(), 201, SessionBody);
+	}
+	return Subsystem;
+}
+
+void FRavensightSubsystemSpec::OpenNewSession(URavensightSubsystem* Subsystem, const FString& SessionBody)
+{
+	const int32 SessionsBefore = SessionRequests(Requests).Num();
+	Subsystem->ResetDeviceId();
+	Subsystem->TrackEvent(TEXT("after_reset"), TMap<FString, FString>());
+	// A batch in flight holds the next flush back: answer each one once (an
+	// answer from before the reset only ends that flight), then flush.
+	for (int32 Round = 0; Round < 5 && SessionRequests(Requests).Num() == SessionsBefore; ++Round)
+	{
+		for (const FHttpRequestPtr& Batch : Batches(Requests))
+		{
+			if (AnsweredBatches.Contains(Batch.Get())) continue;
+			AnsweredBatches.Add(Batch.Get());
+			Answer(Batch, 202, TEXT("{\"accepted\":1}"));
+		}
+		Subsystem->Flush();
+	}
+	const TArray<FHttpRequestPtr> Sessions = SessionRequests(Requests);
+	if (Sessions.Num() > SessionsBefore)
+	{
+		Answer(Sessions.Last(), 201, SessionBody);
+	}
 }
 
 TArray<TSharedPtr<FJsonObject>> FRavensightSubsystemSpec::FlushErrors(URavensightSubsystem* Subsystem)
@@ -426,6 +553,7 @@ void FRavensightSubsystemSpec::Define()
 		bHadDeviceId = GConfig->GetString(SaveSection, DeviceIdKey, SavedDeviceId, GGameUserSettingsIni);
 		bHadOptIn = GConfig->GetBool(SaveSection, OptInKey, bSavedOptIn, GGameUserSettingsIni);
 		GConfig->RemoveKey(SaveSection, OptInKey, GGameUserSettingsIni);
+		GConfig->RemoveKey(SaveSection, IdentityKey, GGameUserSettingsIni);
 		URavensightSubsystem::SaveTrackingEnabled(true);
 
 		Listener = NewObject<URavensightSpecListener>();
@@ -434,6 +562,7 @@ void FRavensightSubsystemSpec::Define()
 
 	AfterEach([this]()
 	{
+		AnsweredBatches.Reset();
 		while (GameInstances.Num() > 0)
 		{
 			StopInstance(GameInstances.Last()->GetSubsystem<URavensightSubsystem>());
@@ -466,6 +595,8 @@ void FRavensightSubsystemSpec::Define()
 		{
 			GConfig->RemoveKey(SaveSection, OptInKey, GGameUserSettingsIni);
 		}
+
+		GConfig->RemoveKey(SaveSection, IdentityKey, GGameUserSettingsIni);
 
 		if (bHadTrackingEnabled)
 		{
@@ -685,6 +816,333 @@ void FRavensightSubsystemSpec::Define()
 			{
 				TestEqual(TEXT("X-Ravensight-Playtest"), Requests[0]->GetHeader(TEXT("X-Ravensight-Playtest")), FString());
 			}
+		});
+	});
+
+	Describe("Identify", [this]()
+	{
+		It("sends the salted hash once per session with the key and the session token, after the events", [this]()
+		{
+			URavensightSubsystem* Subsystem = StartInstance();
+			TestTrue(TEXT("accepted before Init"), Subsystem->Identify(TEXT("12345")));
+			Subsystem->Init(SpecKey);
+			if (!TestEqual(TEXT("settings request"), Requests.Num(), 1)) return;
+			Answer(Requests[0], 200, TEXT("{\"trackingEnabled\":true}"));
+			if (!TestEqual(TEXT("session request"), Requests.Num(), 2)) return;
+			TestFalse(TEXT("no device id in the session body's identify"), BodyOf(Requests[1]).Contains(TEXT("accountHash")));
+			Answer(Requests[1], 201, FString(TEXT("{\"token\":\"tok_id\",\"expiresIn\":3600,\"identify\":{\"salt\":\"")) + IdentifySalt + TEXT("\"}}"));
+
+			const TArray<FHttpRequestPtr> Sent = IdentifyRequests(Requests);
+			if (!TestEqual(TEXT("one identify"), Sent.Num(), 1)) return;
+			const FHttpRequestPtr Request = Sent[0];
+			TestEqual(TEXT("verb"), Request->GetVerb(), FString(TEXT("POST")));
+			TestEqual(TEXT("key"), Request->GetHeader(TEXT("X-API-Key")), FString(SpecKey));
+			TestEqual(TEXT("session"), Request->GetHeader(TEXT("X-Session-Token")), FString(TEXT("tok_id")));
+			TestEqual(TEXT("body"), BodyOf(Request), FString(TEXT("{\"accountHash\":\"")) + IdentifyWire12345 + TEXT("\"}"));
+			TestFalse(TEXT("no device id"), BodyOf(Request).Contains(Subsystem->GetDeviceId()));
+			const int32 BatchAt = Requests.IndexOfByPredicate([](const FHttpRequestPtr& R) { return R->GetURL().EndsWith(TEXT("/track/batch")); });
+			if (BatchAt != INDEX_NONE)
+			{
+				TestTrue(TEXT("after the session's first batch"), BatchAt < Requests.Find(Request));
+			}
+
+			FString Saved;
+			GConfig->GetString(SaveSection, IdentityKey, Saved, GGameUserSettingsIni);
+			TestEqual(TEXT("saved salt and hash only"), Saved, FString(IdentifySalt) + TEXT(":") + IdentifyWire12345);
+
+			Answer(Request, 200, TEXT("{\"playerId\":\"px_90728679b55680f484c23b06f119e6c3\",\"linked\":true,\"verified\":false,\"repeat\":false}"));
+			TestTrue(TEXT("same account again"), Subsystem->Identify(TEXT("12345")));
+			TestEqual(TEXT("nothing more this session"), IdentifyRequests(Requests).Num(), 1);
+			TestTrue(TEXT("identified"), Subsystem->IsIdentified());
+		});
+
+		It("refuses an email: false, nothing saved or sent, the device id kept", [this]()
+		{
+			URavensightSubsystem* Subsystem = StartReady();
+			const FString Device = Subsystem->GetDeviceId();
+			TestFalse(TEXT("refused"), Subsystem->Identify(TEXT("player@example.com")));
+			TestFalse(TEXT("refused empty"), Subsystem->Identify(FString()));
+			TestFalse(TEXT("not identified"), Subsystem->IsIdentified());
+			TestEqual(TEXT("nothing sent"), IdentifyRequests(Requests).Num(), 0);
+			TestFalse(TEXT("nothing saved"), HasSavedKey(IdentityKey));
+			TestEqual(TEXT("device kept"), Subsystem->GetDeviceId(), Device);
+		});
+
+		It("ResetIdentity deletes the saved identity and switches device, sending nothing", [this]()
+		{
+			URavensightSubsystem* Subsystem = StartInstance();
+			Subsystem->Init(SpecKey);
+			if (!TestEqual(TEXT("settings request"), Requests.Num(), 1)) return;
+			Answer(Requests[0], 200, TEXT("{\"trackingEnabled\":true}"));
+			if (!TestEqual(TEXT("session request"), Requests.Num(), 2)) return;
+			Answer(Requests[1], 201, FString(TEXT("{\"token\":\"tok_id\",\"expiresIn\":3600,\"identify\":{\"salt\":\"")) + IdentifySalt + TEXT("\"}}"));
+			TestTrue(TEXT("identified"), Subsystem->Identify(TEXT("u1")));
+			TestEqual(TEXT("sent at once in the open session"), IdentifyRequests(Requests).Num(), 1);
+			TestTrue(TEXT("saved"), HasSavedKey(IdentityKey));
+
+			const FString Device = Subsystem->GetDeviceId();
+			const int32 Before = Requests.Num();
+			Subsystem->ResetIdentity();
+			TestFalse(TEXT("deleted"), HasSavedKey(IdentityKey));
+			TestFalse(TEXT("not identified"), Subsystem->IsIdentified());
+			TestNotEqual(TEXT("fresh device"), Subsystem->GetDeviceId(), Device);
+			TestEqual(TEXT("no request"), Requests.Num(), Before);
+			TestEqual(TEXT("session dropped"), Subsystem->GetSessionToken(), FString());
+		});
+
+		It("without a key holds the id in memory and makes no request", [this]()
+		{
+			URavensightSubsystem* Subsystem = StartInstance();
+			Subsystem->Init(FString());
+			TestTrue(TEXT("accepted"), Subsystem->Identify(TEXT("u1")));
+			TestTrue(TEXT("held"), Subsystem->IsIdentified());
+			Subsystem->ResetIdentity();
+			TestEqual(TEXT("no request"), Requests.Num(), 0);
+			TestFalse(TEXT("nothing saved"), HasSavedKey(IdentityKey));
+		});
+
+		It("drops a held id when the session answer has no salt", [this]()
+		{
+			URavensightSubsystem* Subsystem = StartInstance();
+			Subsystem->Identify(TEXT("u1"));
+			Subsystem->Init(SpecKey);
+			if (!TestEqual(TEXT("settings request"), Requests.Num(), 1)) return;
+			Answer(Requests[0], 200, TEXT("{\"trackingEnabled\":true}"));
+			if (!TestEqual(TEXT("session request"), Requests.Num(), 2)) return;
+			Answer(Requests[1], 201, TEXT("{\"token\":\"tok_id\",\"expiresIn\":3600}"));
+			TestFalse(TEXT("dropped"), Subsystem->IsIdentified());
+			TestEqual(TEXT("nothing sent"), IdentifyRequests(Requests).Num(), 0);
+			TestFalse(TEXT("nothing saved"), HasSavedKey(IdentityKey));
+		});
+
+		It("the game's switch keeps the identity", [this]()
+		{
+			URavensightSubsystem* Subsystem = StartInstance();
+			Subsystem->Init(SpecKey);
+			if (!TestEqual(TEXT("settings request"), Requests.Num(), 1)) return;
+			Answer(Requests[0], 200, TEXT("{\"trackingEnabled\":true}"));
+			if (!TestEqual(TEXT("session request"), Requests.Num(), 2)) return;
+			Answer(Requests[1], 201, FString(TEXT("{\"token\":\"tok_id\",\"expiresIn\":3600,\"identify\":{\"salt\":\"")) + IdentifySalt + TEXT("\"}}"));
+			Subsystem->Identify(TEXT("u1"));
+			Subsystem->SetEnabled(false);
+			TestTrue(TEXT("kept"), HasSavedKey(IdentityKey));
+			TestTrue(TEXT("identified"), Subsystem->IsIdentified());
+		});
+
+		It("a Playtest run keeps it in memory and sends nothing", [this]()
+		{
+			URavensightSubsystem* Subsystem = StartInstance();
+			Subsystem->SetPlaytestContext(TEXT("pt_token"), TEXT("run1"), TEXT("job1"), TEXT("persona"));
+			Subsystem->Init(SpecKey);
+			if (!TestEqual(TEXT("settings request"), Requests.Num(), 1)) return;
+			Answer(Requests[0], 200, TEXT("{\"trackingEnabled\":true}"));
+			if (!TestEqual(TEXT("session request"), Requests.Num(), 2)) return;
+			Answer(Requests[1], 201, FString(TEXT("{\"token\":\"tok_id\",\"expiresIn\":3600,\"identify\":{\"salt\":\"")) + IdentifySalt + TEXT("\"}}"));
+			TestTrue(TEXT("accepted"), Subsystem->Identify(TEXT("u1")));
+			TestTrue(TEXT("held"), Subsystem->IsIdentified());
+			TestEqual(TEXT("nothing sent"), IdentifyRequests(Requests).Num(), 0);
+			TestFalse(TEXT("nothing saved"), HasSavedKey(IdentityKey));
+		});
+
+		It("opting out deletes the saved identity", [this]()
+		{
+			URavensightSubsystem* Subsystem = StartInstance();
+			Subsystem->Init(SpecKey);
+			if (!TestEqual(TEXT("settings request"), Requests.Num(), 1)) return;
+			Answer(Requests[0], 200, TEXT("{\"trackingEnabled\":true}"));
+			if (!TestEqual(TEXT("session request"), Requests.Num(), 2)) return;
+			Answer(Requests[1], 201, FString(TEXT("{\"token\":\"tok_id\",\"expiresIn\":3600,\"identify\":{\"salt\":\"")) + IdentifySalt + TEXT("\"}}"));
+			Subsystem->Identify(TEXT("u1"));
+			TestTrue(TEXT("saved"), HasSavedKey(IdentityKey));
+			Subsystem->SetTrackingEnabled(false);
+			TestFalse(TEXT("deleted"), HasSavedKey(IdentityKey));
+			TestFalse(TEXT("not identified"), Subsystem->IsIdentified());
+		});
+	});
+
+	Describe("campaign links", [this]()
+	{
+		It("sends a valid id lower cased on the first session only", [this]()
+		{
+			URavensightSubsystem* Subsystem = StartInstance();
+			TestTrue(TEXT("accepted before Init"), Subsystem->SetCampaignLink(LinkIdUpper));
+			Subsystem->Init(SpecKey);
+			if (!TestEqual(TEXT("settings request"), Requests.Num(), 1)) return;
+			Answer(Requests[0], 200, TEXT("{\"trackingEnabled\":true}"));
+			if (!TestEqual(TEXT("session request"), Requests.Num(), 2)) return;
+			TestEqual(TEXT("same key"), Requests[1]->GetHeader(TEXT("X-API-Key")), FString(SpecKey));
+			Answer(Requests[1], 201, TEXT("{\"token\":\"tok_1\",\"expiresIn\":3600}"));
+			if (!TestEqual(TEXT("batch request"), Requests.Num(), 3)) return;
+
+			// The session is refused on the batch: the client opens a new one.
+			Answer(Requests[2], 401, TEXT("{\"error\":\"invalid_session\"}"));
+			TestEqualSensitive(TEXT("once, lower case"), SentLinks(Requests), FString::Printf(TEXT("%s,-"), LinkId));
+		});
+
+		It("refuses an id that is not 24 hex characters and keeps the earlier one", [this]()
+		{
+			URavensightSubsystem* Subsystem = StartInstance();
+			TestTrue(TEXT("valid"), Subsystem->SetCampaignLink(LinkId));
+			const TArray<FString> Invalid = { FString(), TEXT("aaaaaaaaaaaaaaaaaaaaaaa"), TEXT("aaaaaaaaaaaaaaaaaaaaaaaaa"),
+				TEXT("gggggggggggggggggggggggg"), FString(TEXT(" ")) + LinkId, FString(LinkId) + TEXT(" ") };
+			for (const FString& Id : Invalid)
+			{
+				TestFalse(*FString::Printf(TEXT("refused '%s'"), *Id), Subsystem->SetCampaignLink(Id));
+			}
+			Subsystem->Init(SpecKey);
+			if (!TestEqual(TEXT("settings request"), Requests.Num(), 1)) return;
+			Answer(Requests[0], 200, TEXT("{\"trackingEnabled\":true}"));
+			TestEqualSensitive(TEXT("the earlier link"), SentLinks(Requests), FString(LinkId));
+		});
+
+		It("sends nothing for an invalid id alone, and a valid call replaces the pending one", [this]()
+		{
+			URavensightSubsystem* Subsystem = StartInstance();
+			TestFalse(TEXT("refused"), Subsystem->SetCampaignLink(TEXT("abc")));
+			Subsystem->Init(SpecKey);
+			if (!TestEqual(TEXT("settings request"), Requests.Num(), 1)) return;
+			Answer(Requests[0], 200, TEXT("{\"trackingEnabled\":true}"));
+			TestEqualSensitive(TEXT("none"), SentLinks(Requests), FString(TEXT("-")));
+			StopInstance(Subsystem);
+			Requests.Reset();
+
+			URavensightSubsystem* Second = StartInstance();
+			TestTrue(TEXT("first"), Second->SetCampaignLink(LinkId));
+			TestTrue(TEXT("second"), Second->SetCampaignLink(OtherLinkId));
+			Second->Init(SpecKey);
+			if (!TestEqual(TEXT("settings request"), Requests.Num(), 1)) return;
+			Answer(Requests[0], 200, TEXT("{\"trackingEnabled\":true}"));
+			TestEqualSensitive(TEXT("the later link"), SentLinks(Requests), FString(OtherLinkId));
+		});
+
+		It("keeps the link after a failed session and after a 201 without a token", [this]()
+		{
+			URavensightSubsystem* Subsystem = StartInstance();
+			Subsystem->SetCampaignLink(LinkId);
+			Subsystem->Init(SpecKey);
+			if (!TestEqual(TEXT("settings request"), Requests.Num(), 1)) return;
+			Answer(Requests[0], 200, TEXT("{\"trackingEnabled\":true}"));
+			if (!TestEqual(TEXT("session request"), Requests.Num(), 2)) return;
+			Answer(Requests[1], 500, TEXT("{\"error\":\"internal_error\"}"));
+			TestFalse(TEXT("no session"), Subsystem->IsSessionReady());
+
+			Subsystem->Flush();
+			if (!TestEqual(TEXT("second session request"), Requests.Num(), 3)) return;
+			Answer(Requests[2], 201, TEXT("{}"));
+			TestFalse(TEXT("no session without a token"), Subsystem->IsSessionReady());
+
+			Subsystem->Flush();
+			if (!TestEqual(TEXT("third session request"), Requests.Num(), 4)) return;
+			Answer(Requests[3], 201, TEXT("{\"token\":\"tok_3\",\"expiresIn\":3600}"));
+			TestTrue(TEXT("session ready"), Subsystem->IsSessionReady());
+			if (!TestEqual(TEXT("batch request"), Requests.Num(), 5)) return;
+			Answer(Requests[4], 401, TEXT("{\"error\":\"invalid_session\"}"));
+
+			TestEqualSensitive(TEXT("kept until the 201 with a token, then cleared"), SentLinks(Requests),
+				FString::Printf(TEXT("%s,%s,%s,-"), LinkId, LinkId, LinkId));
+		});
+
+		It("a link set while the session is on the wire waits for the next session", [this]()
+		{
+			URavensightSubsystem* Subsystem = StartInstance();
+			Subsystem->SetCampaignLink(LinkId);
+			Subsystem->Init(SpecKey);
+			if (!TestEqual(TEXT("settings request"), Requests.Num(), 1)) return;
+			Answer(Requests[0], 200, TEXT("{\"trackingEnabled\":true}"));
+			if (!TestEqual(TEXT("session request"), Requests.Num(), 2)) return;
+			TestTrue(TEXT("a new link meanwhile"), Subsystem->SetCampaignLink(OtherLinkId));
+			Answer(Requests[1], 201, TEXT("{\"token\":\"tok_1\",\"expiresIn\":3600}"));
+			if (!TestEqual(TEXT("batch request"), Requests.Num(), 3)) return;
+			Answer(Requests[2], 401, TEXT("{\"error\":\"invalid_session\"}"));
+			if (!TestEqual(TEXT("next session request"), Requests.Num(), 4)) return;
+			Answer(Requests[3], 201, TEXT("{\"token\":\"tok_2\",\"expiresIn\":3600}"));
+			if (!TestEqual(TEXT("next batch request"), Requests.Num(), 5)) return;
+			// Accepted, so the next 401 opens a session again.
+			Answer(Requests[4], 202, TEXT("{\"accepted\":1}"));
+			Subsystem->TrackEvent(TEXT("later"), TMap<FString, FString>());
+			Subsystem->Flush();
+			if (!TestEqual(TEXT("a later batch"), Requests.Num(), 6)) return;
+			Answer(Requests[5], 401, TEXT("{\"error\":\"invalid_session\"}"));
+
+			TestEqualSensitive(TEXT("each link once"), SentLinks(Requests), FString::Printf(TEXT("%s,%s,-"), LinkId, OtherLinkId));
+		});
+
+		It("waits for the yes with Consent on Opt In, and an opted-out player sends nothing", [this]()
+		{
+			GetMutableDefault<URavensightSettings>()->Consent = ERavensightConsent::OptIn;
+			GConfig->RemoveKey(SaveSection, TrackingEnabledKey, GGameUserSettingsIni);
+			URavensightSubsystem* Subsystem = StartInstance();
+			Subsystem->SetCampaignLink(LinkId);
+			Subsystem->Init(SpecKey);
+			Subsystem->Flush();
+			TestEqual(TEXT("nothing before the yes"), Requests.Num(), 0);
+
+			Subsystem->SetTrackingEnabled(true);
+			if (!TestEqual(TEXT("settings request"), Requests.Num(), 1)) return;
+			Answer(Requests[0], 200, TEXT("{\"trackingEnabled\":true}"));
+			TestEqualSensitive(TEXT("with the first session after the yes"), SentLinks(Requests), FString(LinkId));
+			StopInstance(Subsystem);
+			Requests.Reset();
+
+			GetMutableDefault<URavensightSettings>()->Consent = ERavensightConsent::OptOut;
+			URavensightSubsystem::SaveTrackingEnabled(false);
+			URavensightSubsystem* OptedOut = StartInstance();
+			TestTrue(TEXT("accepted"), OptedOut->SetCampaignLink(LinkId));
+			OptedOut->Init(SpecKey);
+			OptedOut->Flush();
+			TestEqual(TEXT("opted out: no request"), Requests.Num(), 0);
+		});
+
+		It("without a key makes no request", [this]()
+		{
+			URavensightSubsystem* Subsystem = StartInstance();
+			TestTrue(TEXT("accepted"), Subsystem->SetCampaignLink(LinkId));
+			Subsystem->Init(FString());
+			Subsystem->Flush();
+			TestEqual(TEXT("no request"), Requests.Num(), 0);
+		});
+
+		It("a Playtest run never sends it", [this]()
+		{
+			URavensightSubsystem* Subsystem = StartInstance();
+			Subsystem->SetPlaytestContext(TEXT("pt_token"), TEXT("run1"), TEXT("job1"), TEXT("persona"));
+			Subsystem->SetCampaignLink(LinkId);
+			Subsystem->Init(SpecKey);
+			if (!TestEqual(TEXT("settings request"), Requests.Num(), 1)) return;
+			Answer(Requests[0], 200, TEXT("{\"trackingEnabled\":true}"));
+			if (!TestEqual(TEXT("session request"), Requests.Num(), 2)) return;
+			Answer(Requests[1], 201, TEXT("{\"token\":\"tok_pt\",\"expiresIn\":3600}"));
+			if (!TestEqual(TEXT("batch request"), Requests.Num(), 3)) return;
+			Answer(Requests[2], 401, TEXT("{\"error\":\"invalid_session\"}"));
+			TestEqualSensitive(TEXT("never"), SentLinks(Requests), FString(TEXT("-,-")));
+		});
+
+		It("is never saved", [this]()
+		{
+			URavensightSubsystem* Subsystem = StartInstance();
+			Subsystem->SetCampaignLink(LinkId);
+			Subsystem->Init(SpecKey);
+			if (!TestEqual(TEXT("settings request"), Requests.Num(), 1)) return;
+			Answer(Requests[0], 200, TEXT("{\"trackingEnabled\":true}"));
+			TestEqualSensitive(TEXT("sent"), SentLinks(Requests), FString(LinkId));
+			Subsystem->SetCampaignLink(OtherLinkId);
+			GConfig->Flush(false, GGameUserSettingsIni);
+
+			TArray<FString> Saved;
+			GConfig->GetSection(SaveSection, Saved, GGameUserSettingsIni);
+			for (const FString& Line : Saved)
+			{
+				TestFalse(*FString::Printf(TEXT("saved line '%s'"), *Line), Line.Contains(TEXT("64b0000000000000000000")));
+			}
+		});
+
+		It("reads rs_link out of an incoming address", [this]()
+		{
+			TestEqualSensitive(TEXT("universal link"),
+				URavensightSubsystem::CampaignLinkFromUrl(FString(TEXT("https://play.example.com/open?rs_link=")) + LinkIdUpper), FString(LinkId));
+			TestEqualSensitive(TEXT("non-ASCII path"),
+				URavensightSubsystem::CampaignLinkFromUrl(FString(TEXT("https://example.com/café?rs_link=")) + LinkId), FString(LinkId));
+			TestEqualSensitive(TEXT("none"), URavensightSubsystem::CampaignLinkFromUrl(TEXT("https://example.com/open?ref=x")), FString());
 		});
 	});
 
@@ -1280,12 +1738,12 @@ void FRavensightSubsystemSpec::Define()
             TestEqual(TEXT("create"), Requests.Last()->GetVerb(), FString(TEXT("POST")));
             TestEqual(TEXT("pinned session"), Requests.Last()->GetHeader(TEXT("X-Session-Token")), FString(TEXT("tok_spec")));
             Answer(Requests.Last(),201,TEXT("{\"id\":\"0123456789abcdef01234567\",\"status\":\"pending\"}"));
-            Answer(Requests.Last(),200,TEXT("{\"url\":\"https://storage.test/\",\"fields\":{\"key\":\"staging/test\"}}"));
-            TestEqual(TEXT("storage"),Requests.Last()->GetURL(),FString(TEXT("https://storage.test/")));
+            Answer(Requests.Last(),200,TEXT("{\"url\":\"https://files.ravensight.io/reports/\",\"fields\":{\"key\":\"staging/test\"}}"));
+            TestEqual(TEXT("storage"),Requests.Last()->GetURL(),FString(TEXT("https://files.ravensight.io/reports/")));
             TestTrue(TEXT("no session"),Requests.Last()->GetHeader(TEXT("X-Session-Token")).IsEmpty());
             TestTrue(TEXT("no ingest key"),Requests.Last()->GetHeader(TEXT("X-API-Key")).IsEmpty());
             TestTrue(TEXT("binary content"),Requests.Last()->GetContent().Contains(137));
-            Answer(Requests.Last(),204,TEXT(""));
+            Answer(Requests.Last(),204,TEXT(""),TEXT("https://files.ravensight.io/reports/"));
             TestTrue(TEXT("finalize"),Requests.Last()->GetURL().EndsWith(TEXT("/finalize")));
             Answer(Requests.Last(),202,TEXT("{\"id\":\"0123456789abcdef01234567\",\"status\":\"processing\"}"));
             Subsystem->SubmitReport(Handle); TestEqual(TEXT("retry polls"),Requests.Last()->GetVerb(),FString(TEXT("GET")));
@@ -1300,6 +1758,61 @@ void FRavensightSubsystemSpec::Define()
             const FString Handle=Subsystem->PrepareReport(TEXT("stable-id"),TEXT("message"),TEXT("bug"),Empty);
             Subsystem->SetTrackingEnabled(false); const int32 Before=Requests.Num(); Subsystem->SubmitReport(Handle);
             TestEqual(TEXT("no request"),Requests.Num(),Before);
+        });
+        It("refuses an upload address outside the upload host check with nothing sent", [this]()
+        {
+            const TCHAR* Refused[] = {
+                TEXT("http://files.ravensight.io/reports/"), TEXT("https://user:secret@files.ravensight.io/reports/"), TEXT("x"),
+                TEXT("https://storage.example.test/"), TEXT("https://files.ravensight.io.example.com/"),
+                TEXT("https://files.ravensight.io:443/reports/"), TEXT("https://files.ravensight.io./reports/"),
+                TEXT("https://a.files.ravensight.io/"), TEXT("https://files.ravensight.io/reports/#x"),
+                TEXT("https://f\u0456les.ravensight.io/reports/") };
+            auto* Subsystem = StartReady();
+            Subsystem->OnReportResult.AddDynamic(Listener, &URavensightSpecListener::HandleReportResult);
+            const TArray<uint8> Image = {137,80,78,71,0,1,2};
+            int32 Index = 0;
+            for (const TCHAR* Url : Refused)
+            {
+                Listener->LastReportError.Reset();
+                const FString Handle = Subsystem->PrepareReport(FString::Printf(TEXT("refused-report-%d"), ++Index), TEXT("Door blocked"), TEXT("bug"), Image);
+                TestFalse(TEXT("prepared"), Handle.IsEmpty());
+                Subsystem->SubmitReport(Handle);
+                Answer(Requests.Last(),201,TEXT("{\"id\":\"0123456789abcdef01234567\",\"status\":\"pending\"}"));
+                TestTrue(TEXT("asks for the upload"),Requests.Last()->GetURL().EndsWith(TEXT("/upload")));
+                const int32 Before = Requests.Num();
+                TSharedRef<FJsonObject> Grant = MakeShared<FJsonObject>();
+                Grant->SetStringField(TEXT("url"), Url); Grant->SetObjectField(TEXT("fields"), MakeShared<FJsonObject>());
+                FString GrantText; const auto Writer = TJsonWriterFactory<TCHAR>::Create(&GrantText); FJsonSerializer::Serialize(Grant, Writer);
+                Answer(Requests.Last(),200,GrantText);
+                TestEqual(*FString::Printf(TEXT("nothing sent for %s"), Url),Requests.Num(),Before);
+                TestEqual(*FString::Printf(TEXT("invalid_upload for %s"), Url),Listener->LastReportError,FString(TEXT("invalid_upload")));
+            }
+        });
+        It("treats a redirect on the upload as a failed upload and never finalizes", [this]()
+        {
+            auto* Subsystem = StartReady();
+            Subsystem->OnReportResult.AddDynamic(Listener, &URavensightSpecListener::HandleReportResult);
+            const TArray<uint8> Image = {137,80,78,71,0,1,2};
+            const FString Handle = Subsystem->PrepareReport(TEXT("stable-report"), TEXT("Door blocked"), TEXT("bug"), Image);
+            Subsystem->SubmitReport(Handle);
+            Answer(Requests.Last(),201,TEXT("{\"id\":\"0123456789abcdef01234567\",\"status\":\"pending\"}"));
+            Answer(Requests.Last(),200,TEXT("{\"url\":\"https://files.ravensight.io/reports/\",\"fields\":{}}"));
+            TestEqual(TEXT("upload sent"),Requests.Last()->GetURL(),FString(TEXT("https://files.ravensight.io/reports/")));
+            int32 Before = Requests.Num();
+            Answer(Requests.Last(),302,TEXT(""));
+            TestEqual(TEXT("a 3xx is a failed upload"),Listener->LastReportError,FString(TEXT("upload_failed")));
+            TestEqual(TEXT("no finalize after a 3xx"),Requests.Num(),Before);
+
+            // The HTTP module followed a redirect on its own: a 2xx that ended elsewhere.
+            Listener->LastReportError.Reset();
+            Subsystem->SubmitReport(Handle);
+            Answer(Requests.Last(),200,TEXT("{\"id\":\"0123456789abcdef01234567\",\"status\":\"pending\"}"));
+            TestTrue(TEXT("asks again"),Requests.Last()->GetURL().EndsWith(TEXT("/upload")));
+            Answer(Requests.Last(),200,TEXT("{\"url\":\"https://files.ravensight.io/reports/\",\"fields\":{}}"));
+            Before = Requests.Num();
+            Answer(Requests.Last(),204,TEXT(""),TEXT("https://example.com/elsewhere"));
+            TestEqual(TEXT("a followed redirect is a failed upload"),Listener->LastReportError,FString(TEXT("upload_failed")));
+            TestEqual(TEXT("no finalize after a followed redirect"),Requests.Num(),Before);
         });
     });
 
@@ -1341,7 +1854,8 @@ void FRavensightSubsystemSpec::Define()
 			if (!TestEqual(TEXT("one error"), Errors.Num(), 1)) return;
 			TestEqual(TEXT("kind"), Errors[0]->GetStringField(TEXT("rs_kind")), FString(TEXT("error")));
 			TestEqual(TEXT("source"), Errors[0]->GetStringField(TEXT("rs_source")), FString(TEXT("log")));
-			TestEqual(TEXT("severity"), Errors[0]->GetStringField(TEXT("rs_severity")), FString(TEXT("warning")));
+			// A log line at Error is severity error, as the Godot SDK sends for an engine ERROR line (0.6.1).
+			TestEqual(TEXT("severity"), Errors[0]->GetStringField(TEXT("rs_severity")), FString(TEXT("error")));
 			TestEqual(TEXT("type"), Errors[0]->GetStringField(TEXT("rs_error_type")), FString(TEXT("LogTemp")));
 			TestEqual(TEXT("scrubbed"), Errors[0]->GetStringField(TEXT("rs_message")), FString(TEXT("Boot door 7 failed for [email]")));
 			TestFalse(TEXT("no trail with the switch off"), Errors[0]->HasField(TEXT("rs_trail")));
@@ -1456,6 +1970,246 @@ void FRavensightSubsystemSpec::Define()
 			}
 			TestEqual(TEXT("one ensure event"), Ensures, 1);
 			TestEqual(TEXT("nothing else from the ensure block"), Errors.Num(), 1);
+		});
+	});
+
+
+	Describe("sampled positions", [this]()
+	{
+		const FString Plain = TEXT("{\"trackingEnabled\":true}");
+		const FString SessionEvery5 = TEXT("{\"token\":\"tok_pos\",\"expiresIn\":3600,\"positionSampling\":{\"intervalSeconds\":5}}");
+		auto Here = []() -> TOptional<FRavensightPosition> { return FRavensightPosition(10.5, -2, TEXT("cave_2")); };
+
+		It("is off by default: no interval from the server, no sample", [this, Here]()
+		{
+			URavensightSubsystem* Subsystem = StartReady();
+			TestEqual(TEXT("interval"), Subsystem->GetPositionSampleInterval(), 0);
+			TestTrue(TEXT("getter taken"), Subsystem->SamplePositions(Here));
+			TestFalse(TEXT("not sampling"), Subsystem->IsSamplingPositions());
+			const double Now = FPlatformTime::Seconds();
+			TestFalse(TEXT("no tick"), Subsystem->TickPositionSampling(Now + 600));
+			TestEqual(TEXT("none sent"), FlushNamed(Subsystem, TEXT("rs_position")).Num(), 0);
+		});
+
+		It("turns on from the session answer and sends exactly rs_position with rs_kind, rs_x, rs_y and level", [this, Plain, SessionEvery5, Here]()
+		{
+			URavensightSubsystem* Subsystem = StartWith(Plain, SessionEvery5);
+			TestEqual(TEXT("interval"), Subsystem->GetPositionSampleInterval(), 5);
+			Subsystem->SamplePositions(Here);
+			TestTrue(TEXT("sampling"), Subsystem->IsSamplingPositions());
+			const double Now = FPlatformTime::Seconds();
+			TestFalse(TEXT("not before the interval"), Subsystem->TickPositionSampling(Now + 4));
+			TestTrue(TEXT("at the interval"), Subsystem->TickPositionSampling(Now + 5.5));
+
+			const TArray<TSharedPtr<FJsonObject>> Sent = FlushNamed(Subsystem, TEXT("rs_position"));
+			if (!TestEqual(TEXT("one sample"), Sent.Num(), 1)) return;
+			const TSharedPtr<FJsonObject>& Data = Sent[0];
+			TestEqual(TEXT("kind"), Data->GetStringField(TEXT("rs_kind")), FString(TEXT("position")));
+			TestEqual(TEXT("x"), Data->GetNumberField(TEXT("rs_x")), 10.5);
+			TestEqual(TEXT("y"), Data->GetNumberField(TEXT("rs_y")), -2.0);
+			TestEqual(TEXT("level"), Data->GetStringField(TEXT("level")), FString(TEXT("cave_2")));
+			TestTrue(TEXT("an event id"), Data->HasField(TEXT("rs_event_id")));
+			TestEqual(TEXT("nothing else"), Data->Values.Num(), 5);
+		});
+
+		It("turns on from the settings answer, restarts on a new interval and stops on 0", [this, Here]()
+		{
+			URavensightSubsystem* Subsystem = StartInstance();
+			Subsystem->Init(SpecKey);
+			if (!TestEqual(TEXT("settings request"), Requests.Num(), 1)) return;
+			Answer(Requests[0], 200, TEXT("{\"trackingEnabled\":true,\"positionSampling\":{\"intervalSeconds\":10}}"));
+			TestEqual(TEXT("on from settings"), Subsystem->GetPositionSampleInterval(), 10);
+			Subsystem->SamplePositions(Here);
+			TestTrue(TEXT("sampling"), Subsystem->IsSamplingPositions());
+
+			if (!TestEqual(TEXT("session request"), Requests.Num(), 2)) return;
+			Answer(Requests[1], 201, TEXT("{\"token\":\"tok_a\",\"expiresIn\":3600,\"positionSampling\":{\"intervalSeconds\":30}}"));
+			TestEqual(TEXT("the session's interval"), Subsystem->GetPositionSampleInterval(), 30);
+			const double Now = FPlatformTime::Seconds();
+			TestFalse(TEXT("restarted: not at 10"), Subsystem->TickPositionSampling(Now + 11));
+			TestTrue(TEXT("at 30"), Subsystem->TickPositionSampling(Now + 31));
+
+			// A new session (a new device id) whose answer says 0.
+			OpenNewSession(Subsystem, TEXT("{\"token\":\"tok_b\",\"expiresIn\":3600,\"positionSampling\":{\"intervalSeconds\":0}}"));
+			if (!TestEqual(TEXT("a second session"), SessionRequests(Requests).Num(), 2)) return;
+			TestEqual(TEXT("off"), Subsystem->GetPositionSampleInterval(), 0);
+			TestFalse(TEXT("stopped"), Subsystem->IsSamplingPositions());
+			TestFalse(TEXT("no tick"), Subsystem->TickPositionSampling(Now + 600));
+		});
+
+		It("treats 1 and every value outside the set as off", [this, Plain, Here]()
+		{
+			const TCHAR* Answers[] = {
+				TEXT("{\"intervalSeconds\":1}"), TEXT("{\"intervalSeconds\":3}"), TEXT("{\"intervalSeconds\":0.5}"),
+				TEXT("{\"intervalSeconds\":-5}"), TEXT("{\"intervalSeconds\":120}"), TEXT("{\"intervalSeconds\":\"5\"}"),
+				TEXT("{\"intervalSeconds\":null}"), TEXT("{}"), TEXT("\"yes\""), TEXT("5"),
+			};
+			for (const TCHAR* Value : Answers)
+			{
+				Requests.Reset();
+				URavensightSubsystem* Subsystem = StartWith(Plain,
+					FString(TEXT("{\"token\":\"tok_x\",\"expiresIn\":3600,\"positionSampling\":")) + Value + TEXT("}"));
+				Subsystem->SamplePositions(Here);
+				TestEqual(Value, Subsystem->GetPositionSampleInterval(), 0);
+				TestFalse(Value, Subsystem->IsSamplingPositions());
+			}
+		});
+
+		It("sends at most 3,600 a session and counts again in a new session", [this, Plain, SessionEvery5, Here]()
+		{
+			URavensightSubsystem* Subsystem = StartWith(Plain, SessionEvery5);
+			Subsystem->SamplePositions(Here);
+			double Now = FPlatformTime::Seconds();
+			int32 Sent = 0;
+			for (int32 Index = 0; Index < RavensightPositions::MaxSamplesPerSession + 5; ++Index)
+			{
+				Now += 5.0;
+				if (Subsystem->TickPositionSampling(Now)) ++Sent;
+			}
+			TestEqual(TEXT("3,600"), Sent, 3600);
+			TestEqual(TEXT("counted"), Subsystem->GetPositionSampler().GetSamplesThisSession(), 3600);
+
+			OpenNewSession(Subsystem, SessionEvery5);
+			if (!TestEqual(TEXT("a second session"), SessionRequests(Requests).Num(), 2)) return;
+			Now += 5.0;
+			TestTrue(TEXT("a new session starts a new count"), Subsystem->TickPositionSampling(Now));
+			TestEqual(TEXT("one this session"), Subsystem->GetPositionSampler().GetSamplesThisSession(), 1);
+		});
+
+		It("sends nothing before an Opt In yes", [this, Here]()
+		{
+			GetMutableDefault<URavensightSettings>()->Consent = ERavensightConsent::OptIn;
+			GConfig->RemoveKey(SaveSection, TrackingEnabledKey, GGameUserSettingsIni);
+			GConfig->RemoveKey(SaveSection, OptInKey, GGameUserSettingsIni);
+			URavensightSubsystem* Subsystem = StartInstance();
+			Subsystem->Init(SpecKey);
+			Subsystem->SamplePositions(Here);
+			TestFalse(TEXT("no sample"), Subsystem->TickPositionSampling(FPlatformTime::Seconds() + 600));
+			TestEqual(TEXT("no request before the yes"), Requests.Num(), 0);
+			TestEqual(TEXT("nothing queued"), Subsystem->GetQueuedEventCount(), 0);
+		});
+
+		It("stops sending when the player opts out", [this, Plain, SessionEvery5, Here]()
+		{
+			URavensightSubsystem* Subsystem = StartWith(Plain, SessionEvery5);
+			Subsystem->SamplePositions(Here);
+			const double Now = FPlatformTime::Seconds();
+			TestTrue(TEXT("sends while opted in"), Subsystem->TickPositionSampling(Now + 5.5));
+			Subsystem->SetTrackingEnabled(false);
+			TestFalse(TEXT("opted out"), Subsystem->TickPositionSampling(Now + 11));
+		});
+
+		It("sends nothing without a key", [this, Here]()
+		{
+			URavensightSubsystem* Subsystem = StartInstance();
+			Subsystem->Init(FString());
+			Subsystem->SamplePositions(Here);
+			TestFalse(TEXT("no key"), Subsystem->TickPositionSampling(FPlatformTime::Seconds() + 600));
+			TestEqual(TEXT("no request"), Requests.Num(), 0);
+		});
+
+		It("sends nothing while the game has switched it off, and again once it is back on", [this, Plain, SessionEvery5, Here]()
+		{
+			URavensightSubsystem* Subsystem = StartWith(Plain, SessionEvery5);
+			Subsystem->SamplePositions(Here);
+			const double Now = FPlatformTime::Seconds();
+			Subsystem->SetEnabled(false);
+			TestFalse(TEXT("disabled"), Subsystem->TickPositionSampling(Now + 5.5));
+			Subsystem->SetEnabled(true);
+			AddInfo(FString::Printf(TEXT("after SetEnabled(true): IsTrackingActive=%d IsEnabled=%d status=%s"),
+				Subsystem->IsTrackingActive() ? 1 : 0, Subsystem->IsEnabled() ? 1 : 0, *Subsystem->GetStatusReason()));
+			TestTrue(TEXT("enabled again"), Subsystem->TickPositionSampling(Now + 11));
+		});
+
+		It("sends nothing once the server switches tracking off", [this, Here]()
+		{
+			URavensightSubsystem* Subsystem = StartWith(
+				TEXT("{\"trackingEnabled\":false,\"positionSampling\":{\"intervalSeconds\":5}}"), FString());
+			Subsystem->SamplePositions(Here);
+			TestFalse(TEXT("tracking off"), Subsystem->TickPositionSampling(FPlatformTime::Seconds() + 600));
+			TestEqual(TEXT("no batch"), Batches(Requests).Num(), 0);
+		});
+
+		It("sends nothing while the app is in the background", [this, Plain, SessionEvery5, Here]()
+		{
+			URavensightSubsystem* Subsystem = StartWith(Plain, SessionEvery5);
+			Subsystem->SamplePositions(Here);
+			const double Now = FPlatformTime::Seconds();
+			FCoreDelegates::ApplicationWillEnterBackgroundDelegate.Broadcast();
+			TestFalse(TEXT("in the background"), Subsystem->TickPositionSampling(Now + 5.5));
+			FCoreDelegates::ApplicationHasEnteredForegroundDelegate.Broadcast();
+			TestTrue(TEXT("back"), Subsystem->TickPositionSampling(Now + 11));
+		});
+
+		It("sends nothing and does not warn for an unset answer from the getter", [this, Plain, SessionEvery5]()
+		{
+			URavensightSubsystem* Subsystem = StartWith(Plain, SessionEvery5);
+			Subsystem->SamplePositions([]() { return TOptional<FRavensightPosition>(); });
+			const double Now = FPlatformTime::Seconds();
+			TestFalse(TEXT("nothing"), Subsystem->TickPositionSampling(Now + 5.5));
+			TestFalse(TEXT("still nothing"), Subsystem->TickPositionSampling(Now + 11));
+			TestEqual(TEXT("none sent"), FlushNamed(Subsystem, TEXT("rs_position")).Num(), 0);
+		});
+
+		It("sends nothing for a bad position and warns once", [this, Plain, SessionEvery5]()
+		{
+			AddExpectedMessagePlain(TEXT("SamplePositions: the getter must give"), EAutomationExpectedMessageFlags::Contains, 1);
+			URavensightSubsystem* Subsystem = StartWith(Plain, SessionEvery5);
+			const FRavensightPosition Bad[] = {
+				FRavensightPosition(TNumericLimits<double>::Max() * 2.0, 0, TEXT("a")),
+				FRavensightPosition(1, 2, FString()),
+				FRavensightPosition(),
+			};
+			double Now = FPlatformTime::Seconds();
+			for (const FRavensightPosition& Value : Bad)
+			{
+				Subsystem->SamplePositions([Value]() { return TOptional<FRavensightPosition>(Value); });
+				Now += 5.5;
+				TestFalse(TEXT("not sent"), Subsystem->TickPositionSampling(Now));
+			}
+			TestEqual(TEXT("none sent"), FlushNamed(Subsystem, TEXT("rs_position")).Num(), 0);
+		});
+
+		It("treats a Blueprint delegate whose object is gone as no sample and warns once", [this, Plain, SessionEvery5]()
+		{
+			AddExpectedMessagePlain(TEXT("the position delegate is no longer bound"), EAutomationExpectedMessageFlags::Contains, 1);
+			URavensightSubsystem* Subsystem = StartWith(Plain, SessionEvery5);
+			FRavensightPositionDelegate Unbound;
+			TestFalse(TEXT("an unbound delegate is refused"), Subsystem->SamplePositionsWithDelegate(Unbound));
+
+			URavensightSpecListener* Owner = NewObject<URavensightSpecListener>();
+			FRavensightPositionDelegate Bound;
+			Bound.BindUFunction(Owner, TEXT("HandlePosition"));
+			TestTrue(TEXT("a bound delegate is taken"), Subsystem->SamplePositionsWithDelegate(Bound));
+			double Now = FPlatformTime::Seconds() + 5.5;
+			TestTrue(TEXT("sampled through the delegate"), Subsystem->TickPositionSampling(Now));
+
+			Owner->MarkAsGarbage();
+			CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
+			Now += 5.5;
+			TestFalse(TEXT("gone: nothing"), Subsystem->TickPositionSampling(Now));
+			Now += 5.5;
+			TestFalse(TEXT("still nothing"), Subsystem->TickPositionSampling(Now));
+			const TArray<TSharedPtr<FJsonObject>> Sent = FlushNamed(Subsystem, TEXT("rs_position"));
+			if (!TestEqual(TEXT("one sample"), Sent.Num(), 1)) return;
+			TestEqual(TEXT("level from the delegate"), Sent[0]->GetStringField(TEXT("level")), FString(TEXT("bp_level")));
+		});
+
+		It("stops on StopSamplingPositions and for good when the subsystem shuts down", [this, Plain, SessionEvery5, Here]()
+		{
+			URavensightSubsystem* Subsystem = StartWith(Plain, SessionEvery5);
+			TestFalse(TEXT("an unset getter is refused"), Subsystem->SamplePositions(TFunction<TOptional<FRavensightPosition>()>()));
+			Subsystem->SamplePositions(Here);
+			TestTrue(TEXT("sampling"), Subsystem->IsSamplingPositions());
+			Subsystem->StopSamplingPositions();
+			TestFalse(TEXT("stopped"), Subsystem->IsSamplingPositions());
+			TestFalse(TEXT("no tick"), Subsystem->TickPositionSampling(FPlatformTime::Seconds() + 600));
+
+			Subsystem->SamplePositions(Here);
+			TestTrue(TEXT("again"), Subsystem->IsSamplingPositions());
+			StopInstance(Subsystem);
+			TestFalse(TEXT("shut down"), Subsystem->IsSamplingPositions());
+			TestFalse(TEXT("refused after shutdown"), Subsystem->SamplePositions(Here));
 		});
 	});
 
