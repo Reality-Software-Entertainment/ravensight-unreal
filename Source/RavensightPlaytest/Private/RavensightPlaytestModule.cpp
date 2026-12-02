@@ -28,7 +28,7 @@
 //   can turn the view onto it with mouse moves it measures.
 //
 // Answers: "RSPT1 ok <seq>", "RSPT1 names <seq> <count> <name>...",
-// "RSPT1 at <seq> <tx> <ty> <tz> <cx> <cy> <cz> <fx> <fy> <fz>" or
+// "RSPT1 at <seq> <tx> <ty> <tz> <cx> <cy> <cz> <fx> <fy> <fz> <radius>" or
 // "RSPT1 error <seq> <reason>". That is all it does: no keyboard, no console
 // commands, nothing over the network, no file and no analytics.
 // None of it ever moves the system cursor or reaches another window or
@@ -610,14 +610,17 @@ private:
 		{
 			return FString::Printf(TEXT("RSPT1 error %d not_found"), Request.Seq);
 		}
-		const FVector At = Target->GetComponentsBoundingBox(true).IsValid ? Target->GetComponentsBoundingBox(true).GetCenter() : Target->GetActorLocation();
+		// The centre of what the actor draws, and half its smallest size: how far off its centre a view can face and still be on it.
+		const FBox Bounds = Target->GetComponentsBoundingBox(true);
+		const FVector At = Bounds.IsValid ? Bounds.GetCenter() : Target->GetActorLocation();
+		const double Radius = Bounds.IsValid ? Bounds.GetExtent().GetMin() / 100.0 : 0.0;
 		const FVector From = Camera->GetCameraLocation();
 		const FVector Facing = Camera->GetCameraRotation().Vector();
 		double T[3], C[3], F[3];
 		RavensightPlaytestPipe::ToRunner(At.X, At.Y, At.Z, false, T);
 		RavensightPlaytestPipe::ToRunner(From.X, From.Y, From.Z, false, C);
 		RavensightPlaytestPipe::ToRunner(Facing.X, Facing.Y, Facing.Z, true, F);
-		return FString::Printf(TEXT("RSPT1 at %d %.3f %.3f %.3f %.3f %.3f %.3f %.4f %.4f %.4f"), Request.Seq, T[0], T[1], T[2], C[0], C[1], C[2], F[0], F[1], F[2]);
+		return FString::Printf(TEXT("RSPT1 at %d %.3f %.3f %.3f %.3f %.3f %.3f %.4f %.4f %.4f %.3f"), Request.Seq, T[0], T[1], T[2], C[0], C[1], C[2], F[0], F[1], F[2], Radius);
 	}
 
 	void Unbind()
