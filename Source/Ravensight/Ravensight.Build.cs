@@ -31,6 +31,9 @@ public class Ravensight : ModuleRules
 				"Projects",
 				// GRHIAdapterName, for the gpu device field on POST /session.
 				"RHI",
+				// The playtest pause hook's loopback connection (RavensightPlaytestTime.cpp).
+				"Sockets",
+				"Networking",
 			}
 		);
 

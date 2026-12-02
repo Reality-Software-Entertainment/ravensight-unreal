@@ -2,6 +2,12 @@
 
 All notable changes to this plugin are documented here.
 
+## [Unreleased]
+
+### Added
+
+- Playtest pause hook. `URavensightPlaytestTimeSubsystem` starts only when the Ravensight playtest runner launches a Windows, macOS or Linux game with `RAVENSIGHT_PLAYTEST_CONTROL`, `RAVENSIGHT_PLAYTEST_TOKEN` and `RAVENSIGHT_PLAYTEST_RUN_ID`. It connects to the runner on 127.0.0.1, runs a mutual challenge and response keyed by the per launch secret (the secret is never sent, and nothing is obeyed before the runner proves it), and accepts `pause`, `resume`, `time_scale` (above 0, at most 1), `advance` and `state` through `SetGamePaused` and `SetGlobalTimeDilation`, or the game's own `OnPlaytestTimeScale`. A pause resumes by itself after its timeout (30 seconds by default) and at once when the runner goes away. Off in the editor, every player's build, mobile and consoles, and with `bEnabled = false`. The protocol is `Private/RavensightPlaytestCore.h`, standard C++ checked by the host check against the shared vectors. The module now also depends on `Sockets` and `Networking`. Sends nothing to Ravensight.
+
 ## [0.7.0] - 2026-11-29
 
 Sampled positions for Level heatmaps.

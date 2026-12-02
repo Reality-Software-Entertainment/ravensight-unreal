@@ -833,6 +833,40 @@ for the rest of the run. Where the runner cannot set the environment, turn
 Auto Initialize off and call `SetPlaytestContext` before `Init`. `IsPlaytest()`
 says whether this is a Playtest run.
 
+### Pausing for a playtest
+
+A native game keeps running while the playtester decides what to do next.
+The plugin lets the playtest runner freeze your game's clock while the
+playtester thinks, let it run for a moment after each input, and slow it
+down (`URavensightPlaytestTimeSubsystem`, a game instance subsystem that
+starts itself).
+
+- **Only in a playtest.** It starts only when the runner launched a Windows,
+  macOS or Linux game with `RAVENSIGHT_PLAYTEST_CONTROL`,
+  `RAVENSIGHT_PLAYTEST_TOKEN` and `RAVENSIGHT_PLAYTEST_RUN_ID` set. A
+  player's build never has them, so it never opens a connection and never
+  pauses. Never in the editor, mobile or consoles. Set
+  `URavensightPlaytestTimeSubsystem::bEnabled = false` before the game
+  instance starts to switch it off anyway.
+- **This machine only.** The game connects to the runner on `127.0.0.1`.
+  Each side proves it holds a secret that changes on every launch by
+  answering the other's random challenge, and the secret itself is never
+  sent; the game obeys nothing until the runner has proved it. Nothing is
+  sent to Ravensight and nothing is charged.
+- **A pause always ends.** After 30 seconds without word from the runner the
+  game resumes by itself, and it resumes at once if the runner goes away.
+  The runner can never set a scale above 1.
+- **How it pauses.** `UGameplayStatics::SetGamePaused(true)`; slow motion is
+  `SetGlobalTimeDilation(s)`. Actors set to tick while paused, and anything
+  on real time, keep moving, and the report says so. A game with its own
+  clock can take over by binding
+  `URavensightPlaytestTimeSubsystem::OnPlaytestTimeScale` (called with the
+  scale, 0 for paused; return true when applied) and setting
+  `bUnscaledTimeStops` when nothing on real time moves while paused.
+
+The protocol rules live in `Private/RavensightPlaytestCore.h` (standard C++
+only), which `Tools/host-check/run.sh` checks against the shared vectors.
+
 ## Architecture
 
 ```

@@ -45,3 +45,7 @@ python3 "$HERE/../upload-host-vectors/generate.py" --check
 
 "$CXX" -std=c++17 -Wall -Wextra -Werror "$HERE/report-hash.cpp" -o "$OUT/report-hash"
 "$OUT/report-hash"
+
+# The pause hook core against the shared vectors (std C++ only).
+"$CXX" -std=c++17 -Wall -Wextra -Wshadow -Werror "$HERE/pause-hook.cpp" -o "$OUT/pause-hook"
+"$OUT/pause-hook" "$ROOT/Source/Ravensight/Private/Tests/Fixtures/pause-hook-vectors.json"
