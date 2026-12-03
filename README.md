@@ -833,6 +833,89 @@ for the rest of the run. Where the runner cannot set the environment, turn
 Auto Initialize off and call `SetPlaytestContext` before `Init`. `IsPlaytest()`
 says whether this is a Playtest run.
 
+### Local playtest frames and mouse (Mac and Linux)
+
+The plugin has a second, separate module, `RavensightPlaytest`, that lets the
+`ravensight-playtest` CLI play a packaged game on your own machine
+(`ravensight-playtest run --driver unreal_driver --native-build
+YourGame.app`). The CLI starts the game with an open pipe and
+`-RavensightPlaytestFd=<fd>`, and the module answers two requests on it:
+
+* a frame: the game's rendered viewport, Slate and UMG included, as a PNG;
+* the mouse: move, press or release a button at a pixel of that frame, as the
+  game's own Slate input. The system cursor is never moved and no other
+  window or application is touched;
+* mouse look: the mouse moved by an amount, handed to the game viewport as
+  its `MouseX` and `MouseY` axes, which is what a captured mouse gives a game.
+  First person views and orbit cameras turn, through Enhanced Input
+  (`Mouse XY 2D-Axis`) or the older axis reads, without taking the capture or
+  warping your cursor;
+* the mouse wheel at a pixel of the frame, through Slate;
+* a virtual gamepad: buttons, sticks and triggers as the game's own
+  `FKeyEvent` and `FAnalogInputEvent` (through Slate while the game viewport
+  has the first player's focus, otherwise straight to the viewport, which is
+  where Slate hands them). Everything it holds is let go when the module
+  shuts down;
+* named things: the first tag of each tagged actor, and where one of them is
+  and where the camera is and faces (in the pause hook's units, metres with Y
+  up), so the CLI can turn the view onto it with mouse moves it measures. Tag
+  an actor to make it aimable.
+
+The keyboard comes from the CLI through the operating system, to the game's
+process only. The request parser is `Private/RavensightPlaytestPipe.h`
+(standard C++), which `Tools/host-check/run.sh` checks.
+
+* Inert without the switch, and when the descriptor is not a pipe or socket.
+* No keyboard, no console commands, nothing over the network, no open port,
+  no file written and no events recorded.
+* Only the process that launched the game holds the other end of the pipe.
+* Works in a sandboxed Mac Shipping build, because the pipe is inherited.
+* Built for Mac and Linux only; on other platforms the module is not loaded.
+
+Without it, the CLI falls back to capturing the game window, which on macOS
+needs the Screen Recording permission for the terminal that runs the CLI, and
+to clicking with the system pointer.
+
+### Pausing for a playtest
+
+A native game keeps running while the playtester decides what to do next.
+The plugin lets the playtest runner freeze your game's clock while the
+playtester thinks, let it run for a moment after each input, and slow it
+down (`URavensightPlaytestTimeSubsystem`, a game instance subsystem that
+starts itself).
+
+- **Only in a playtest.** It starts only when the runner launched a Windows,
+  macOS or Linux game with `RAVENSIGHT_PLAYTEST_CONTROL`,
+  `RAVENSIGHT_PLAYTEST_TOKEN` and `RAVENSIGHT_PLAYTEST_RUN_ID` set. A
+  player's build never has them, so it never opens a connection and never
+  pauses. Never in the editor, mobile or consoles. Set
+  `URavensightPlaytestTimeSubsystem::bEnabled = false` before the game
+  instance starts to switch it off anyway.
+- **This machine only.** The game connects to the runner on `127.0.0.1`.
+  Each side proves it holds a secret that changes on every launch by
+  answering the other's random challenge, and the secret itself is never
+  sent; the game obeys nothing until the runner has proved it. The game's
+  challenge comes from the engine's own cryptographic random source, the
+  PlatformCrypto plugin that ships with Unreal Engine (the plugin enables
+  it); without it the hook stays off. Nothing is sent to Ravensight and
+  nothing is charged.
+- **A pause always ends.** After 30 seconds without word from the runner the
+  game resumes by itself, and it resumes at once if the runner goes away.
+  Your `OnPlaytestTimeScale` (below) is asked once for the running scale; if
+  it returns false, the plugin still leaves the paused state and tells the
+  runner, so only your own code can keep your game still. The runner can
+  never set a scale above 1.
+- **How it pauses.** `UGameplayStatics::SetGamePaused(true)`; slow motion is
+  `SetGlobalTimeDilation(s)`. Actors set to tick while paused, and anything
+  on real time, keep moving, and the report says so. A game with its own
+  clock can take over by binding
+  `URavensightPlaytestTimeSubsystem::OnPlaytestTimeScale` (called with the
+  scale, 0 for paused; return true when applied) and setting
+  `bUnscaledTimeStops` when nothing on real time moves while paused.
+
+The protocol rules live in `Private/RavensightPlaytestCore.h` (standard C++
+only), which `Tools/host-check/run.sh` checks against the shared vectors.
+
 ## Architecture
 
 ```

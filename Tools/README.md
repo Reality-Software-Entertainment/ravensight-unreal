@@ -91,6 +91,11 @@ shared `upload-host-vectors.json`, generated into
 `RavensightUploadHostVectors.inl` by `Tools/upload-host-vectors/generate.py`
 (run it after copying a new fixture; `run.sh` fails when the file is stale).
 
+Last, it runs `host-check/playtest-pipe.cpp` against the local playtest pipe's
+request parser (`Source/RavensightPlaytest/Private/RavensightPlaytestPipe.h`):
+every request the CLI sends at protocol 3 (frames, the mouse, mouse look, the
+wheel, the gamepad, names and locate) and the lines the module must drop.
+
 This proves the logic, not the build. The subsystem, UnrealHeaderTool,
 UnrealBuildTool and the engine's real headers are not involved.
 

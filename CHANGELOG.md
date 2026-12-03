@@ -2,6 +2,32 @@
 
 All notable changes to this plugin are documented here.
 
+## [0.8.0] - 2026-12-03
+
+### Added
+
+* `RavensightPlaytest`, a second runtime module (Mac and Linux) that hands
+  the game's own frames to the `ravensight-playtest` CLI, and takes its mouse
+  input as the game's own Slate input, over a pipe the CLI opens at launch
+  (`-RavensightPlaytestFd=<fd>`). A packaged game can then be playtested
+  locally without screen capture permission and without moving the system
+  cursor. Inert without the switch; no keyboard, no network, no files, no
+  events. Built and run in a sandboxed Mac Shipping build on Unreal Engine
+  5.8.3.
+* `RavensightPlaytest` protocol 3 (`RSPT1 hello 3`): mouse look (a move by an
+  amount, as the viewport's `MouseX` and `MouseY` axes, so a game that captures
+  the mouse turns its camera without the system cursor moving), the mouse
+  wheel at a pixel, a virtual gamepad (buttons, sticks and triggers as
+  `FKeyEvent` and `FAnalogInputEvent`), and the names and places of tagged
+  actors for aiming. The request parser moved to the standard C++
+  `RavensightPlaytestPipe.h`, checked by `Tools/host-check/playtest-pipe.cpp`.
+  The module now depends on `ApplicationCore`.
+
+- Playtest pause hook. `URavensightPlaytestTimeSubsystem` starts only when the Ravensight playtest runner launches a Windows, macOS or Linux game with `RAVENSIGHT_PLAYTEST_CONTROL`, `RAVENSIGHT_PLAYTEST_TOKEN` and `RAVENSIGHT_PLAYTEST_RUN_ID`. It connects to the runner on 127.0.0.1, runs a mutual challenge and response keyed by the per launch secret (the secret is never sent, and nothing is obeyed before the runner proves it), and accepts `pause`, `resume`, `time_scale` (above 0, at most 1), `advance` and `state` through `SetGamePaused` and `SetGlobalTimeDilation`, or the game's own `OnPlaytestTimeScale`. A pause resumes by itself after its timeout (30 seconds by default) and at once when the runner goes away. Off in the editor, every player's build, mobile and consoles, and with `bEnabled = false`. The protocol is `Private/RavensightPlaytestCore.h`, standard C++ checked by the host check against the shared vectors. The module now also depends on `Sockets` and `Networking`. Sends nothing to Ravensight.
+- A pause that times out, or a runner that goes away, now always ends the pause, even when `OnPlaytestTimeScale` refuses the running scale. The `auto_resumed` notice says `handler_refused`, and the next pause asks the handler again. The hello's `pause_mode`, `unscaled_time` and `capabilities` come from `RavensightPlaytest::HelloMode`, checked against the shared vectors.
+- Playtest 3D view (pause hook contract section 9). The hook offers `view3d` and answers `state` with `view3d: true` from the first player's `PlayerCameraManager` (location, rotation, an overlap on the camera channel at the near clip distance for a camera inside geometry), the controlled pawn (`UCharacterMovementComponent::IsMovingOnGround`, its velocity, and a short sweep of its shape along its movement input for a wall) and the bounds of the static colliding actors (at most 4,096, read once per level change), converted to metres with Y up, so the runner finds a player stuck or fallen out of the world, a camera inside a wall or upside down, and moves that get nowhere. `OnPlaytestView3d` answers it instead (an `FRavensightView3d` in Unreal units); `bView3dEnabled = false` offers none. Capped at 4,096 bytes, no NaN ever sent, read only by the local runner. The encoder is `RavensightPlaytest::EncodeView3d` in `Private/RavensightPlaytestCore.h`, checked by the host check against the shared vectors.
+- The game challenge now takes its 32 random bytes from the engine's PlatformCrypto plugin (`FEncryptionContext::CreateRandomBytes`) instead of `std::random_device`, whose randomness the C++ standard does not promise. The plugin now enables PlatformCrypto, and on Windows, macOS and Linux the module depends on it; if it gives no bytes, the pause hook stays off.
+
 ## [0.7.0] - 2026-11-29
 
 Sampled positions for Level heatmaps.
