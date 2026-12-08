@@ -13,7 +13,7 @@ name: CI
 # a night when main has not moved since the last green run costs one short job.
 on:
   schedule:
-    - cron: '55 6 * * 1-5'
+    - cron: '55 6 * * 1'
   workflow_dispatch:
 
 permissions:
